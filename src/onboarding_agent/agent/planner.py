@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Protocol
 
 import anthropic
+from anthropic.types import TextBlockParam
 from pydantic import BaseModel, Field, ValidationError
 
 from onboarding_agent.cache import Cache, cache_key
@@ -130,20 +131,34 @@ class ClaudePlanner:
         self._cache.set(key, plan.model_dump_json())
         return plan
 
+    def _system_blocks(self, base: Plan) -> list[TextBlockParam]:
+        """Stable prefix: instructions plus the standards catalogue, cached for an hour.
+
+        Prompt caching is a prefix match, so everything that does not change between
+        requests (instructions, tools, standards, pipeline stages) goes first and carries the
+        cache breakpoint; the per-request specification follows in the user turn.
+        """
+        static = (
+            f"Tools: {', '.join(base.tools)}\nStandards: {', '.join(base.standards)}\n"
+            f"Pipeline stages: {', '.join(base.pipeline_stages)}\n"
+        )
+        return [
+            {"type": "text", "text": self._SYSTEM},
+            {"type": "text", "text": static, "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+        ]
+
     def _call(self, spec: ProjectSpec, feedback: str, base: Plan) -> Plan:
         catalogue = "\n".join(f"- {i.path} [{i.category}]: {i.purpose}" for i in base.items)
         user = (
             f"Project specification (JSON):\n{spec.model_dump_json(indent=2)}\n\n"
-            f"Catalogue of files the generator will produce:\n{catalogue}\n\n"
-            f"Tools: {', '.join(base.tools)}\nStandards: {', '.join(base.standards)}\n"
-            f"Pipeline stages: {', '.join(base.pipeline_stages)}\n"
+            f"Catalogue of files the generator will produce:\n{catalogue}\n"
         )
         if feedback:
             user += f"\nThe user reviewed an earlier plan and asked for this change: {feedback}\n"
         response = self._client.messages.parse(
             model=self._settings.agent_model,
             max_tokens=self._settings.agent_max_tokens,
-            system=[{"type": "text", "text": self._SYSTEM, "cache_control": {"type": "ephemeral"}}],
+            system=self._system_blocks(base),
             messages=[{"role": "user", "content": user}],
             output_format=_ModelPlan,
             output_config={"effort": self._settings.agent_effort},

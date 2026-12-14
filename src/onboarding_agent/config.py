@@ -46,6 +46,8 @@ class Settings(BaseSettings):
 
     github_token: SecretStr | None = None
     github_owner: str | None = None
+    auto_publish: bool = True
+    github_repo_private: bool = True
 
     audit_log_path: Path = Path("./audit.jsonl")
     workspace_root: Path = Path("./generated")

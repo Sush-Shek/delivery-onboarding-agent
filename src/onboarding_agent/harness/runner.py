@@ -97,6 +97,7 @@ class Harness:
         ledger: AuditLedger,
         publisher: GitHubPublisher | None = None,
         max_prompt_chars: int = 4000,
+        auto_publish: bool = True,
     ) -> None:
         """Wire the harness.
 
@@ -107,6 +108,7 @@ class Harness:
             ledger: Audit ledger receiving every transition.
             publisher: Optional GitHub publisher for the generated project.
             max_prompt_chars: Input budget for the user's prompt.
+            auto_publish: Push to the forge as soon as a project is generated.
         """
         self._store = store
         self._planner = planner
@@ -114,6 +116,7 @@ class Harness:
         self._ledger = ledger
         self._publisher = publisher
         self._max_prompt = max_prompt_chars
+        self._auto_publish = auto_publish
 
     # ---------------------------------------------------------------- intake
     def start(self, prompt: str, actor: str = "user") -> Session:
@@ -266,22 +269,38 @@ class Harness:
             sha256=session.artifact.sha256,
             accepted_by=actor,
         )
+        if self._auto_publish and self._publisher is not None:
+            self._store.put(session)
+            self._publish_session(session, actor)
 
     def publish(self, session_id: str, actor: str = "user") -> Session:
         """Push the generated project to GitHub, when a publisher is configured."""
         session = self._require(session_id, SessionState.GENERATED)
-        if self._publisher is None or session.artifact is None or session.plan is None:
+        if self._publisher is None:
             msg = "publishing is not configured (set GITHUB_TOKEN and GITHUB_OWNER)"
             raise HarnessError(msg)
-        url = self._publisher.publish(
-            session.plan.spec.name, session.artifact.directory, session.plan.spec.description
-        )
-        session.artifact = session.artifact.model_copy(update={"repository_url": url})
-        session.state = SessionState.PUBLISHED
-        self._ledger.record(session.id, actor, "project.published", repository_url=url)
-        session.touch()
+        self._publish_session(session, actor)
         self._store.put(session)
         return session
+
+    def _publish_session(self, session: Session, actor: str) -> None:
+        if self._publisher is None or session.artifact is None or session.plan is None:
+            msg = "nothing to publish"
+            raise HarnessError(msg)
+        try:
+            url = self._publisher.publish(
+                session.plan.spec.name, session.artifact.directory, session.plan.spec.description
+            )
+        except Exception as exc:
+            session.error = f"publish failed: {type(exc).__name__}; the archive is still available"
+            self._ledger.record(session.id, "system", "publish.failed", error=type(exc).__name__)
+            _log.exception("harness.publish_failed")
+            return
+        session.artifact = session.artifact.model_copy(update={"repository_url": url})
+        session.state = SessionState.PUBLISHED
+        session.error = None
+        self._ledger.record(session.id, actor, "project.published", repository_url=url)
+        session.touch()
 
     # --------------------------------------------------------------- helpers
     def get(self, session_id: str) -> Session:

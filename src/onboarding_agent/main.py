@@ -47,7 +47,11 @@ def build_harness(settings: Settings) -> tuple[Harness, bool]:
     )
     publisher = None
     if settings.github_token and settings.github_owner:
-        publisher = GitHubPublisher(settings.github_token.get_secret_value(), settings.github_owner)
+        publisher = GitHubPublisher(
+            settings.github_token.get_secret_value(),
+            settings.github_owner,
+            private=settings.github_repo_private,
+        )
     harness = Harness(
         store=SessionStore(settings.session_ttl_seconds),
         planner=build_planner(settings, cache),
@@ -55,6 +59,7 @@ def build_harness(settings: Settings) -> tuple[Harness, bool]:
         ledger=ledger,
         publisher=publisher,
         max_prompt_chars=settings.max_prompt_chars,
+        auto_publish=settings.auto_publish,
     )
     return harness, publisher is not None
 

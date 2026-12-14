@@ -68,6 +68,14 @@ def test_claude_plan_is_used_and_cached() -> None:
     assert again.source == "cache" and fake.calls == 1
 
 
+def test_system_prefix_is_cached_and_user_turn_is_specific() -> None:
+    planner = ClaudePlanner(_settings(), MemoryCache(10, 60), client=_client(_FakeMessages(None)))
+    blocks = planner._system_blocks(OfflinePlanner().propose(SPEC))
+    assert blocks[-1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert "Standards:" in blocks[-1]["text"]
+    assert "cache_control" not in blocks[0]
+
+
 def test_api_failure_falls_back_to_offline() -> None:
     request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
     err = anthropic.APIStatusError("boom", response=httpx.Response(500, request=request), body=None)

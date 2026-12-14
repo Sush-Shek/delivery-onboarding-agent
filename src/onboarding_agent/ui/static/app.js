@@ -85,7 +85,10 @@
 
   function renderResult(session) {
     const a = session.artifact;
-    text("result-text", `${a.file_count} files generated for ${session.plan.spec.name} (sha256 ${a.sha256.slice(0, 12)}…).`);
+    const base = `${a.file_count} files generated for ${session.plan.spec.name} (sha256 ${a.sha256.slice(0, 12)}…).`;
+    text("result-text", a.repository_url
+      ? `${base} Repository created: ${a.repository_url} — clone it with git clone ${a.repository_url}.git`
+      : session.error ? `${base} ${session.error}` : base);
     $("download").href = `/api/v1/sessions/${session.id}/download`;
     show("download");
     show("publish", state.publishAvailable && session.state === "generated");

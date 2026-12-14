@@ -96,6 +96,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     WORKSPACE_ROOT=/tmp/workspace \
     AUDIT_LOG_PATH=/tmp/audit.jsonl
 
+# Apply pending Debian security updates so the image does not carry fixed HIGH CVEs between base
+# image rebuilds (Trivy gates on fixed CRITICAL/HIGH). No packages are installed, only upgraded.
+# hadolint ignore=DL3005
+RUN apt-get update \
+    && apt-get -y upgrade --no-install-recommends \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
 # Fixed uid/gid so that Kubernetes runAsUser/fsGroup (10001) match the image. System account with
 # no home directory and no login shell.
 RUN groupadd --system --gid 10001 app \
