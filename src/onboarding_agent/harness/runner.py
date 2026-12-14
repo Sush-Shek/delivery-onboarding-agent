@@ -40,7 +40,7 @@ from onboarding_agent.telemetry import get_tracer
 if TYPE_CHECKING:
     from onboarding_agent.agent.planner import Planner
     from onboarding_agent.audit import AuditLedger
-    from onboarding_agent.generators.python_project import ProjectGenerator
+    from onboarding_agent.generators import CookiecutterGenerator
     from onboarding_agent.publish.github import GitHubPublisher
 
 _log = get_logger(__name__)
@@ -93,7 +93,7 @@ class Harness:
         self,
         store: SessionStore,
         planner: Planner,
-        generator: ProjectGenerator,
+        generator: CookiecutterGenerator,
         ledger: AuditLedger,
         publisher: GitHubPublisher | None = None,
         max_prompt_chars: int = 4000,

@@ -224,11 +224,19 @@ def infer_intent(prompt: str, answers: Mapping[str, str] | None = None) -> Inten
         kind=kind,
         name=name,
         data_class=data_class,
-        description=re.sub(r"\s+", " ", prompt).strip()[:500],
+        description=_safe_description(prompt),
         features=_extract_features(lower),
         questions=_open_questions(language, kind, data_class, name, "name" in answers),
         unsupported_language=unsupported,
     )
+
+
+def _safe_description(prompt: str) -> str:
+    """One-line description without template delimiters (the template engine renders it)."""
+    text = re.sub(r"\s+", " ", prompt).strip()
+    for marker in ("{{", "}}", "{%", "%}", "{#", "#}"):
+        text = text.replace(marker, " ")
+    return re.sub(r"\s+", " ", text).strip()[:500] or "project"
 
 
 def _theme_word(lower: str) -> str:

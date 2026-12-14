@@ -1,5 +1,5 @@
-"""Project generators (Python only in this iteration)."""
+"""Project generators backed by the Cookiecutter template registry."""
 
-from onboarding_agent.generators.python_project import GenerationError, ProjectGenerator
+from onboarding_agent.generators.cookiecutter_project import CookiecutterGenerator, GenerationError
 
-__all__ = ["GenerationError", "ProjectGenerator"]
+__all__ = ["CookiecutterGenerator", "GenerationError"]

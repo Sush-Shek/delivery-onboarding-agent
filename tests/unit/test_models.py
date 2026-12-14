@@ -64,3 +64,11 @@ def test_decision_changes_bounded() -> None:
 @given(st.text(min_size=1, max_size=2000))
 def test_decision_comment_any_text(comment: str) -> None:
     assert Decision(verdict="reject", comment=comment).comment == comment
+
+
+@pytest.mark.parametrize("text", ["{{ 7*7 }}", "a {% if x %} b", "{# c #}"])
+def test_description_and_owner_reject_template_syntax(text: str) -> None:
+    with pytest.raises(ValidationError):
+        _spec(description=text)
+    with pytest.raises(ValidationError):
+        _spec(owner=text)

@@ -48,3 +48,11 @@ def test_inferred_name_when_user_delegates() -> None:
 def test_normalise_name() -> None:
     assert normalise_name("My Cool Service!") == "my-cool-service"
     assert normalise_name("123") is None
+
+
+def test_description_strips_template_delimiters() -> None:
+    d = infer_intent(
+        "Onboard a Python service called safe-svc with {{ 7*7 }} in the text for internal data"
+    )
+    assert "{{" not in d.description
+    assert d.to_spec().description.startswith("Onboard a Python service")

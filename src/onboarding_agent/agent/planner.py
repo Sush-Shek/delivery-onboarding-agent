@@ -10,6 +10,7 @@ the human accepts it.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Protocol
 
 import anthropic
@@ -20,11 +21,12 @@ from onboarding_agent.cache import Cache, cache_key
 from onboarding_agent.config import Settings
 from onboarding_agent.logging_config import get_logger
 from onboarding_agent.models import Plan, PlanItem, ProjectKind, ProjectSpec
-from onboarding_agent.standards import PIPELINE_STAGES, STANDARDS, TOOLS, planned_items
+from onboarding_agent.standards import PIPELINE_STAGES, STANDARDS, TOOLS
 from onboarding_agent.telemetry import get_tracer
 
 _log = get_logger(__name__)
 _tracer = get_tracer(__name__)
+Catalogue = Callable[[ProjectSpec], tuple[PlanItem, ...]]
 
 
 class PlannerError(RuntimeError):
@@ -40,7 +42,14 @@ class Planner(Protocol):
 
 
 class OfflinePlanner:
-    """Deterministic planner built from the standards catalogue."""
+    """Deterministic planner: the template's file list plus the standards catalogue."""
+
+    def __init__(
+        self, catalogue: Catalogue, template_label: Callable[[ProjectSpec], str] | None = None
+    ) -> None:
+        """``catalogue`` lists the files the template produces for a spec (a dry-run bake)."""
+        self._catalogue = catalogue
+        self._label = template_label or (lambda _: "template")
 
     def propose(self, spec: ProjectSpec, feedback: str = "") -> Plan:
         """Build the standard plan for ``spec``; ``feedback`` is recorded as a risk note."""
@@ -53,9 +62,9 @@ class OfflinePlanner:
         if feedback:
             risks.append(f"Revision requested: {feedback[:200]}")
         return Plan(
-            summary=_summary(spec),
+            summary=_summary(spec, self._label(spec)),
             spec=spec,
-            items=planned_items(spec),
+            items=self._catalogue(spec),
             tools=TOOLS,
             standards=STANDARDS,
             pipeline_stages=PIPELINE_STAGES,
@@ -82,15 +91,20 @@ class ClaudePlanner:
     _SYSTEM = (
         "You are the planning step of a software delivery onboarding agent. You propose; "
         "a named human accepts, revises or rejects. You never execute anything. "
-        "Given a project specification and a fixed catalogue of files the generator can "
-        "produce, write a short plan summary for an engineer, give each catalogue path a "
+        "Given a project specification and the fixed catalogue of files the verified template "
+        "produces, write a short plan summary for an engineer, give each catalogue path a "
         "precise one-sentence purpose tailored to the project, and list concrete risks. "
         "Use only the paths in the catalogue; do not invent paths. Be specific about the "
         "project's domain, data classification and features. No marketing language."
     )
 
     def __init__(
-        self, settings: Settings, cache: Cache, client: anthropic.Anthropic | None = None
+        self,
+        settings: Settings,
+        cache: Cache,
+        catalogue: Catalogue,
+        client: anthropic.Anthropic | None = None,
+        template_label: Callable[[ProjectSpec], str] | None = None,
     ) -> None:
         """Create the planner from ``settings``; ``client`` can be injected for tests."""
         self._settings = settings
@@ -102,7 +116,7 @@ class ClaudePlanner:
             timeout=settings.agent_request_timeout_seconds,
             max_retries=2,
         )
-        self._fallback = OfflinePlanner()
+        self._fallback = OfflinePlanner(catalogue, template_label)
 
     def propose(self, spec: ProjectSpec, feedback: str = "") -> Plan:
         """Ask Claude for the plan; fall back to the offline plan on API failure."""
@@ -194,15 +208,20 @@ class ClaudePlanner:
         )
 
 
-def build_planner(settings: Settings, cache: Cache) -> Planner:
+def build_planner(
+    settings: Settings,
+    cache: Cache,
+    catalogue: Catalogue,
+    template_label: Callable[[ProjectSpec], str] | None = None,
+) -> Planner:
     """Pick the planner for the current configuration."""
     if settings.live_planning_enabled:
-        return ClaudePlanner(settings, cache)
+        return ClaudePlanner(settings, cache, catalogue, template_label=template_label)
     _log.info("planner.offline_mode")
-    return OfflinePlanner()
+    return OfflinePlanner(catalogue, template_label)
 
 
-def _summary(spec: ProjectSpec) -> str:
+def _summary(spec: ProjectSpec, template: str) -> str:
     kind = {
         ProjectKind.SERVICE: "a FastAPI HTTP service",
         ProjectKind.CLI: "a command-line tool",
@@ -215,5 +234,5 @@ def _summary(spec: ProjectSpec) -> str:
         f"(src layout, Ruff, mypy strict, pytest with coverage, Bandit, pip-audit), ships a "
         f"hardened container, a Helm chart, Terraform for Azure and a GitHub Actions pipeline "
         f"with quality, security and deployment stages for dev, test and prod. "
-        f"Description: {spec.description}"
+        f"Files come from the verified template {template}. Description: {spec.description}"
     )

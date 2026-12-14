@@ -49,6 +49,10 @@ class Settings(BaseSettings):
     auto_publish: bool = True
     github_repo_private: bool = True
 
+    template_python_repo: str = "https://github.com/Sush-Shek/cookiecutter-python"
+    template_python_ref: str = "v0.1.0"
+    template_cache_dir: Path = Path("./generated/.templates")
+
     audit_log_path: Path = Path("./audit.jsonl")
     workspace_root: Path = Path("./generated")
     session_ttl_seconds: int = Field(default=86400, ge=60)

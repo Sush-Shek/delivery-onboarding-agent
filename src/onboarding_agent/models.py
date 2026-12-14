@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+TEMPLATE_DELIMITERS = ("{{", "{%", "{#")
 PROJECT_NAME_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
 MAX_NAME_LEN = 50
 MAX_FEATURE_LEN = 60
@@ -95,6 +96,15 @@ class ProjectSpec(BaseModel):
     def _valid_name(cls, value: str) -> str:
         if not PROJECT_NAME_RE.match(value):
             msg = "project name must be kebab-case: lowercase letters, digits and single hyphens"
+            raise ValueError(msg)
+        return value
+
+    @field_validator("description", "owner")
+    @classmethod
+    def _no_template_syntax(cls, value: str) -> str:
+        """Free text is rendered by the template engine; keep Jinja delimiters out of it."""
+        if any(marker in value for marker in TEMPLATE_DELIMITERS):
+            msg = "text must not contain template delimiters such as {{ or {%"
             raise ValueError(msg)
         return value
 

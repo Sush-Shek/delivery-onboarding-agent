@@ -13,6 +13,7 @@
 | Helm | chart `deploy/helm/delivery-onboarding-agent`, values per environment `values-dev.yaml`, `values-test.yaml`, `values-prod.yaml` |
 | Terraform | `infra/terraform`, remote state in Azure Storage, one workspace per environment |
 | Quality gates (CI) | `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy`, `uv run pytest` (coverage >= 85%), `uv run bandit -c pyproject.toml -r src`, `uv run pip-audit`, `uv run python scripts/clean_code_check.py`, Gitleaks, Trivy (fs + image), Checkov (Terraform + Helm), Hadolint, Helm lint, SBOM (Syft/CycloneDX) |
+| Templates | Generated projects come from `https://github.com/Sush-Shek/cookiecutter-python` (`service/`, `cli/`, `worker/`, `library/`) at `TEMPLATE_PYTHON_REF`; the agent's `templates` CI job bakes every kind at that ref |
 | Clean-code script | `scripts/clean_code_check.py`: radon cyclomatic complexity <= B per function, maintainability index >= 20 per module (radon rank A), vulture dead code at 80% confidence, interrogate docstring coverage >= 90%, no `print`, no `TODO` without a ticket id |
 | Bootstrap for GitHub -> Azure | `scripts/bootstrap_azure_oidc.sh` creates the app registration, federated credentials per environment and prints the GitHub secrets to set |
 | Logging | structlog JSON to stdout; fields `event`, `level`, `timestamp`, `trace_id`, `span_id`, `request_id`, `session_id` |

@@ -1,13 +1,14 @@
 """The Python project standard as data.
 
-This module is the single source of truth for what a generated Python project
-contains: the tool set, the rules, the pipeline stages and the file catalogue.
-``docs/PYTHON_STANDARDS.md`` is the human-readable version of the same list.
+The tool set, the rules and the pipeline stages are listed here for the plan the
+user reviews; the files themselves come from the Cookiecutter template repository,
+which carries its own verification pipeline. ``docs/PYTHON_STANDARDS.md`` is the
+human-readable version of the same list.
 """
 
 from __future__ import annotations
 
-from onboarding_agent.models import PlanItem, ProjectKind, ProjectSpec
+import fnmatch
 
 TOOLS: tuple[str, ...] = (
     "uv (dependency and environment manager, locked)",
@@ -58,293 +59,92 @@ PIPELINE_STAGES: tuple[str, ...] = (
 )
 
 
-def planned_items(spec: ProjectSpec) -> tuple[PlanItem, ...]:
-    """Return the file catalogue the generator will produce for ``spec``."""
-    pkg = spec.package_name
-    items: list[PlanItem] = [
-        PlanItem(
-            path="pyproject.toml",
-            category="config",
-            purpose="Project metadata, dependencies and tool configuration (ruff, mypy, pytest, coverage, bandit).",
-        ),
-        PlanItem(
-            path="README.md",
-            category="docs",
-            purpose="How to run, test and deploy the project; links to the standards.",
-        ),
-        PlanItem(
-            path="docs/STANDARDS.md",
-            category="docs",
-            purpose="The Python standards this project follows, with the enforcing tool for each rule.",
-        ),
-        PlanItem(
-            path=".gitignore",
-            category="config",
-            purpose="Ignore virtual environments, caches, build output, local env files and Terraform state.",
-        ),
-        PlanItem(
-            path=".env.example",
-            category="config",
-            purpose="Documented environment variables; secrets left empty.",
-        ),
-        PlanItem(
-            path=".pre-commit-config.yaml",
-            category="quality",
-            purpose="Local hooks mirroring the CI gates.",
-        ),
-        PlanItem(
-            path=f"src/{pkg}/__init__.py", category="source", purpose="Package marker and version."
-        ),
-        PlanItem(
-            path=f"src/{pkg}/config.py",
-            category="source",
-            purpose="Typed settings loaded from the environment.",
-        ),
-        PlanItem(
-            path=f"src/{pkg}/logging_config.py",
-            category="source",
-            purpose="structlog JSON logging with trace correlation.",
-        ),
-        PlanItem(
-            path=f"src/{pkg}/telemetry.py",
-            category="source",
-            purpose="OpenTelemetry tracer provider and OTLP export.",
-        ),
-        PlanItem(path="tests/conftest.py", category="tests", purpose="Shared fixtures."),
-        PlanItem(
-            path="tests/unit/test_config.py", category="tests", purpose="Settings validation tests."
-        ),
-        PlanItem(
-            path="tests/unit/test_logging.py",
-            category="tests",
-            purpose="Logging and telemetry wiring tests (JSON output, trace ids, exporters).",
-        ),
-        PlanItem(
-            path="scripts/clean_code_check.py",
-            category="quality",
-            purpose="Complexity, dead code, docstring coverage and forbidden-call gate.",
-        ),
-        PlanItem(
-            path=".github/workflows/ci.yml",
-            category="ci",
-            purpose="Quality and security gates on every pull request and push.",
-        ),
-        PlanItem(
-            path=".github/workflows/cd.yml",
-            category="ci",
-            purpose="Build, scan, sign and deploy to dev, test and prod.",
-        ),
-        PlanItem(
-            path=".gitlab-ci.yml",
-            category="ci",
-            purpose="GitLab mirror of the same stages for the target forge.",
-        ),
-        PlanItem(
-            path="SECURITY.md",
-            category="security",
-            purpose="Vulnerability reporting and supported versions.",
-        ),
-        PlanItem(
-            path=".gitleaks.toml", category="security", purpose="Secret scanning configuration."
-        ),
-        PlanItem(
-            path="CODEOWNERS", category="config", purpose="Review ownership for the owning team."
-        ),
-    ]
-    if spec.kind is ProjectKind.SERVICE:
-        items += [
-            PlanItem(
-                path=f"src/{pkg}/main.py",
-                category="source",
-                purpose="FastAPI application factory with health endpoints and middleware.",
-            ),
-            PlanItem(
-                path=f"src/{pkg}/api/routes.py",
-                category="source",
-                purpose="Versioned API routes with validated request and response models.",
-            ),
-            PlanItem(
-                path=f"src/{pkg}/api/schemas.py",
-                category="source",
-                purpose="Pydantic request and response schemas.",
-            ),
-            PlanItem(
-                path="tests/unit/test_api.py",
-                category="tests",
-                purpose="Endpoint tests with the FastAPI test client.",
-            ),
-            PlanItem(
-                path="tests/integration/test_smoke.py",
-                category="tests",
-                purpose="Smoke tests run against a deployed environment.",
-            ),
-            PlanItem(
-                path="Dockerfile",
-                category="container",
-                purpose="Multi-stage, non-root, pinned base image, health check.",
-            ),
-            PlanItem(
-                path=".dockerignore",
-                category="container",
-                purpose="Keep the build context small and free of secrets.",
-            ),
-            PlanItem(
-                path="deploy/helm/Chart.yaml", category="deploy", purpose="Helm chart metadata."
-            ),
-            PlanItem(
-                path="deploy/helm/values.yaml",
-                category="deploy",
-                purpose="Default values: image, resources, probes, security context, autoscaling.",
-            ),
-            PlanItem(
-                path="deploy/helm/values-dev.yaml",
-                category="deploy",
-                purpose="Development overrides.",
-            ),
-            PlanItem(
-                path="deploy/helm/values-test.yaml", category="deploy", purpose="Test overrides."
-            ),
-            PlanItem(
-                path="deploy/helm/values-prod.yaml",
-                category="deploy",
-                purpose="Production overrides with pinned image tag and higher replicas.",
-            ),
-            PlanItem(
-                path="deploy/helm/templates/deployment.yaml",
-                category="deploy",
-                purpose="Hardened Deployment with probes and workload identity.",
-            ),
-            PlanItem(
-                path="deploy/helm/templates/service.yaml",
-                category="deploy",
-                purpose="ClusterIP service.",
-            ),
-            PlanItem(
-                path="deploy/helm/templates/ingress.yaml",
-                category="deploy",
-                purpose="Ingress with TLS.",
-            ),
-            PlanItem(
-                path="deploy/helm/templates/hpa.yaml",
-                category="deploy",
-                purpose="Horizontal pod autoscaler.",
-            ),
-            PlanItem(
-                path="deploy/helm/templates/pdb.yaml",
-                category="deploy",
-                purpose="Pod disruption budget.",
-            ),
-            PlanItem(
-                path="deploy/helm/templates/networkpolicy.yaml",
-                category="deploy",
-                purpose="Default-deny network policy with required egress.",
-            ),
-            PlanItem(
-                path="deploy/helm/templates/serviceaccount.yaml",
-                category="deploy",
-                purpose="Service account annotated for Azure workload identity.",
-            ),
-            PlanItem(
-                path="deploy/helm/templates/_helpers.tpl",
-                category="deploy",
-                purpose="Naming and label helpers.",
-            ),
-            PlanItem(
-                path="infra/terraform/main.tf",
-                category="infra",
-                purpose="Azure resources for the service: resource group, Key Vault, identity, monitoring, AKS namespace binding.",
-            ),
-            PlanItem(
-                path="infra/terraform/variables.tf",
-                category="infra",
-                purpose="Environment, location and sizing inputs.",
-            ),
-            PlanItem(
-                path="infra/terraform/outputs.tf",
-                category="infra",
-                purpose="Identity client id, Key Vault name, App Insights connection.",
-            ),
-            PlanItem(
-                path="infra/terraform/providers.tf",
-                category="infra",
-                purpose="Provider and backend configuration.",
-            ),
-            PlanItem(
-                path="infra/terraform/env/dev.tfvars",
-                category="infra",
-                purpose="Development sizing.",
-            ),
-            PlanItem(
-                path="infra/terraform/env/test.tfvars", category="infra", purpose="Test sizing."
-            ),
-            PlanItem(
-                path="infra/terraform/env/prod.tfvars",
-                category="infra",
-                purpose="Production sizing and hardening.",
-            ),
-        ]
-    elif spec.kind is ProjectKind.CLI:
-        items += [
-            PlanItem(
-                path=f"src/{pkg}/cli.py",
-                category="source",
-                purpose="Argument parsing with validated options and exit codes.",
-            ),
-            PlanItem(
-                path="tests/unit/test_cli.py", category="tests", purpose="CLI behaviour tests."
-            ),
-            PlanItem(
-                path=".github/workflows/release.yml",
-                category="ci",
-                purpose="Build and publish the wheel on tags.",
-            ),
-        ]
-    elif spec.kind is ProjectKind.WORKER:
-        items += [
-            PlanItem(
-                path=f"src/{pkg}/worker.py",
-                category="source",
-                purpose="Graceful worker loop with health file and backoff.",
-            ),
-            PlanItem(
-                path="tests/unit/test_worker.py", category="tests", purpose="Worker loop tests."
-            ),
-            PlanItem(
-                path="Dockerfile",
-                category="container",
-                purpose="Multi-stage, non-root, pinned base image.",
-            ),
-            PlanItem(
-                path="deploy/helm/Chart.yaml", category="deploy", purpose="Helm chart metadata."
-            ),
-            PlanItem(path="deploy/helm/values.yaml", category="deploy", purpose="Worker defaults."),
-            PlanItem(
-                path="deploy/helm/templates/deployment.yaml",
-                category="deploy",
-                purpose="Hardened Deployment without a Service.",
-            ),
-            PlanItem(
-                path="deploy/helm/templates/_helpers.tpl",
-                category="deploy",
-                purpose="Naming and label helpers.",
-            ),
-        ]
-    else:
-        items += [
-            PlanItem(
-                path=f"src/{pkg}/core.py",
-                category="source",
-                purpose="Public API of the library with validated inputs.",
-            ),
-            PlanItem(
-                path="tests/unit/test_core.py",
-                category="tests",
-                purpose="Library tests including property-based tests.",
-            ),
-            PlanItem(
-                path=".github/workflows/release.yml",
-                category="ci",
-                purpose="Build and publish the wheel on tags.",
-            ),
-        ]
-    return tuple(items)
+_CATEGORY_RULES: tuple[tuple[str, str], ...] = (
+    (".github/*", "ci"),
+    (".gitlab-ci.yml", "ci"),
+    ("Dockerfile", "container"),
+    (".dockerignore", "container"),
+    ("deploy/*", "deploy"),
+    ("infra/*", "infra"),
+    ("tests/*", "tests"),
+    ("src/*", "source"),
+    ("docs/*", "docs"),
+    ("README.md", "docs"),
+    ("SECURITY.md", "security"),
+    (".gitleaks.toml", "security"),
+    ("scripts/*", "quality"),
+    (".pre-commit-config.yaml", "quality"),
+)
+
+_PURPOSES: tuple[tuple[str, str], ...] = (
+    (
+        "pyproject.toml",
+        "Project metadata, dependencies and tool configuration (ruff, mypy, pytest, coverage, bandit).",
+    ),
+    ("README.md", "How to run, test and deploy the project; links to the standards."),
+    (
+        "docs/STANDARDS.md",
+        "The Python standards this project follows, with the enforcing tool for each rule.",
+    ),
+    (
+        ".gitignore",
+        "Ignore virtual environments, caches, build output, local env files and Terraform state.",
+    ),
+    (".env.example", "Documented environment variables; secrets left empty."),
+    (".pre-commit-config.yaml", "Local hooks mirroring the CI gates."),
+    ("src/*/__init__.py", "Package marker and version."),
+    ("src/*/config.py", "Typed settings loaded from the environment."),
+    ("src/*/logging_config.py", "structlog JSON logging with trace correlation."),
+    ("src/*/telemetry.py", "OpenTelemetry tracer provider and OTLP export."),
+    ("src/*/main.py", "FastAPI application factory with health endpoints and telemetry."),
+    ("src/*/api/routes.py", "Versioned API routes with validated request and response models."),
+    ("src/*/api/schemas.py", "Pydantic request and response schemas."),
+    ("src/*/cli.py", "Argument parsing with validated options and exit codes."),
+    ("src/*/worker.py", "Graceful worker loop with health file and backoff."),
+    ("src/*/core.py", "Public API of the library with validated inputs."),
+    ("tests/conftest.py", "Shared fixtures."),
+    ("tests/unit/test_config.py", "Settings validation tests."),
+    ("tests/unit/test_logging.py", "Logging and telemetry wiring tests."),
+    ("tests/unit/test_api.py", "Endpoint tests with the FastAPI test client."),
+    ("tests/integration/test_smoke.py", "Smoke tests run against a deployed environment."),
+    (
+        "scripts/clean_code_check.py",
+        "Complexity, dead code, docstring coverage and forbidden-call gate.",
+    ),
+    (".github/workflows/ci.yml", "Quality and security gates on every pull request and push."),
+    (".github/workflows/cd.yml", "Build, scan, sign and deploy to dev, test and prod."),
+    (".github/workflows/release.yml", "Build and publish on tags."),
+    (".gitlab-ci.yml", "GitLab mirror of the same stages for the target forge."),
+    ("SECURITY.md", "Vulnerability reporting and supported versions."),
+    (".gitleaks.toml", "Secret scanning configuration."),
+    ("CODEOWNERS", "Review ownership for the owning team."),
+    ("Dockerfile", "Multi-stage, non-root, pinned base image, health check."),
+    (".dockerignore", "Keep the build context small and free of secrets."),
+    ("deploy/helm/Chart.yaml", "Helm chart metadata."),
+    (
+        "deploy/helm/values.yaml",
+        "Default values: image, resources, probes, security context, autoscaling.",
+    ),
+    ("deploy/helm/values-*.yaml", "Per-environment overrides."),
+    ("deploy/helm/templates/*", "Hardened Kubernetes manifests rendered by Helm."),
+    ("infra/terraform/*.tf", "Azure resources for the project, one workspace per environment."),
+    ("infra/terraform/env/*.tfvars", "Per-environment sizing and hardening."),
+    (".template-provenance.json", "Which template, version and inputs produced this project."),
+)
+
+
+def categorise(path: str) -> str:
+    """Return the plan category for a generated file path."""
+    for pattern, category in _CATEGORY_RULES:
+        if fnmatch.fnmatch(path, pattern):
+            return category
+    return "config"
+
+
+def purpose_of(path: str, package_name: str) -> str:
+    """Return a one-sentence purpose for a generated file path."""
+    normalised = path.replace(f"src/{package_name}/", "src/*/")
+    for pattern, purpose in _PURPOSES:
+        if fnmatch.fnmatch(normalised, pattern):
+            return purpose
+    return f"Part of the {categorise(path)} set defined by the template."

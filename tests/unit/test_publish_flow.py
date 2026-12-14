@@ -8,7 +8,7 @@ import pytest
 
 from onboarding_agent.agent.planner import OfflinePlanner
 from onboarding_agent.audit import AuditLedger
-from onboarding_agent.generators import ProjectGenerator
+from onboarding_agent.generators import CookiecutterGenerator
 from onboarding_agent.harness import Harness, SessionStore
 from onboarding_agent.models import Decision, SessionState
 
@@ -27,20 +27,22 @@ class _FakePublisher:
         return f"https://github.com/example/{name}"
 
 
-def _harness(tmp_path: Path, publisher: _FakePublisher, auto: bool = True) -> Harness:
+def _harness(
+    tmp_path: Path, generator: CookiecutterGenerator, publisher: _FakePublisher, auto: bool = True
+) -> Harness:
     return Harness(
         store=SessionStore(600),
-        planner=OfflinePlanner(),
-        generator=ProjectGenerator(tmp_path / "gen"),
+        planner=OfflinePlanner(generator.catalogue),
+        generator=generator,
         ledger=AuditLedger(tmp_path / "a.jsonl", mirror_to_log=False),
         publisher=publisher,  # type: ignore[arg-type]
         auto_publish=auto,
     )
 
 
-def test_accept_publishes_and_returns_url(tmp_path: Path) -> None:
+def test_accept_publishes_and_returns_url(tmp_path: Path, generator: CookiecutterGenerator) -> None:
     pub = _FakePublisher()
-    h = _harness(tmp_path, pub)
+    h = _harness(tmp_path, generator, pub)
     s = h.start(PROMPT)
     s = h.decide(s.id, Decision(verdict="accept"))
     assert s.state is SessionState.PUBLISHED
@@ -49,8 +51,8 @@ def test_accept_publishes_and_returns_url(tmp_path: Path) -> None:
     assert pub.calls == ["payments-ledger"]
 
 
-def test_publish_failure_keeps_archive(tmp_path: Path) -> None:
-    h = _harness(tmp_path, _FakePublisher(fail=True))
+def test_publish_failure_keeps_archive(tmp_path: Path, generator: CookiecutterGenerator) -> None:
+    h = _harness(tmp_path, generator, _FakePublisher(fail=True))
     s = h.start(PROMPT)
     s = h.decide(s.id, Decision(verdict="accept"))
     assert s.state is SessionState.GENERATED
@@ -58,9 +60,9 @@ def test_publish_failure_keeps_archive(tmp_path: Path) -> None:
     assert "publish failed" in s.error
 
 
-def test_manual_publish_when_auto_off(tmp_path: Path) -> None:
+def test_manual_publish_when_auto_off(tmp_path: Path, generator: CookiecutterGenerator) -> None:
     pub = _FakePublisher()
-    h = _harness(tmp_path, pub, auto=False)
+    h = _harness(tmp_path, generator, pub, auto=False)
     s = h.start(PROMPT)
     s = h.decide(s.id, Decision(verdict="accept"))
     assert s.state is SessionState.GENERATED

@@ -7,7 +7,7 @@ This iteration implements **Python** projects (service, CLI, worker, library). J
 ## How it works
 
 ```
-intent ──> clarify (options) ──> propose plan ──> human decision ──> generate ──> download / publish
+intent ──> clarify (options) ──> dry-run bake + propose plan ──> human decision ──> bake from template ──> publish to GitHub
                                      ^                 │ revise (max 5)
                                      └─────────────────┘
 ```
@@ -15,9 +15,9 @@ intent ──> clarify (options) ──> propose plan ──> human decision ─
 | Component | Responsibility |
 |---|---|
 | `agent/intent.py` | Rule-based inference of language, kind, data class, name and features from the prompt; clarifying questions with options for the rest |
-| `agent/planner.py` | `ClaudePlanner` asks Claude (`claude-opus-5-5`, structured output, prompt caching) for the plan summary, per-file purposes and risks; `OfflinePlanner` builds the same plan deterministically. The model never writes code |
+| `agent/planner.py` | `ClaudePlanner` asks Claude (`claude-opus-5-5`, structured output, prompt caching) only for the plan summary, per-file purposes and risks; the file list comes from the template; `OfflinePlanner` builds the same plan deterministically. The model never writes code and cannot add or remove files |
 | `harness/runner.py` | State machine, human gate, revision and input budgets, audit of every transition |
-| `generators/` | Jinja templates rendering the accepted plan into files; output confined to the workspace, archived and hashed |
+| `generators/`, `templates_registry.py` | Bakes the accepted plan from the Cookiecutter template repository (`cookiecutter-python`, one directory per kind, pinned ref); a dry-run bake produces the file list the user reviews; output confined to the workspace, archived and hashed. See [docs/TEMPLATES.md](docs/TEMPLATES.md) |
 | `audit/ledger.py` | Append-only JSONL ledger with a SHA-256 hash chain and `verify()` |
 | `api/` | FastAPI routes under `/api/v1`; every request and response is a bounded Pydantic schema |
 | `ui/` | Single page, no framework, no external requests |
@@ -57,6 +57,10 @@ The full pipeline (lint, types, tests, clean code, SAST, dependency audit, secre
 ## Deploy to Azure
 
 Terraform in `infra/terraform` creates the resource group, AKS, ACR, Key Vault, Log Analytics and Application Insights per environment; the Helm chart in `deploy/helm/delivery-onboarding-agent` deploys the service with workload identity, Key Vault-backed secrets, autoscaling, disruption budget and network policy. GitHub Actions deploys from `main` through `dev`, `test` and `prod` environments using OIDC, with a required review before `prod`. Step by step: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). One-time Azure and GitHub wiring: `scripts/bootstrap_azure_oidc.sh`.
+
+## Templates
+
+Projects are generated from [github.com/Sush-Shek/cookiecutter-python](https://github.com/Sush-Shek/cookiecutter-python), which verifies itself on every change and weekly by baking every kind and running the generated project's full gates. `TEMPLATE_PYTHON_REPO` and `TEMPLATE_PYTHON_REF` select the repository and the pinned release; a local checkout path works offline. How it works and how to add a language: [docs/TEMPLATES.md](docs/TEMPLATES.md).
 
 ## Configuration
 

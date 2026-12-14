@@ -24,6 +24,7 @@ permissions:
 
 env:
   PYTHON_VERSION: "3.12"
+  TEMPLATE_REF: v0.1.0
   IMAGE_NAME: delivery-onboarding-agent
   CI_IMAGE: delivery-onboarding-agent:ci
   HELM_VERSION: v3.22.2
@@ -35,6 +36,34 @@ env:
   UPLOAD_SARIF: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
 
 jobs:
+  templates:
+    name: Templates (bake cookiecutter-python, all kinds)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      # The agent generates projects from the template repository, so the agent's CI bakes the
+      # real templates at the pinned ref. TEMPLATE_REF below must match the default in config.py.
+      - uses: actions/checkout@v5
+        with:
+          repository: Sush-Shek/cookiecutter-python
+          ref: ${{ env.TEMPLATE_REF }}
+          path: cookiecutter-python
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --all-extras --dev
+      - name: Bake every kind from the real templates
+        env:
+          TEMPLATE_PYTHON_REPO: ${{ github.workspace }}/cookiecutter-python
+          TEMPLATE_PYTHON_REF: ${{ env.TEMPLATE_REF }}
+        run: uv run pytest tests/integration/test_real_templates.py -m templates --no-cov -q
+
   lint:
     name: Lint (ruff)
     runs-on: ubuntu-24.04
@@ -486,6 +515,7 @@ jobs:
       - container
       - iac
       - sbom
+      - templates
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

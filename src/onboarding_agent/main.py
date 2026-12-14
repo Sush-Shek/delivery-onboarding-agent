@@ -25,11 +25,12 @@ from onboarding_agent.api.schemas import HealthResponse
 from onboarding_agent.audit import AuditLedger
 from onboarding_agent.cache import build_cache
 from onboarding_agent.config import Settings, get_settings
-from onboarding_agent.generators import ProjectGenerator
+from onboarding_agent.generators import CookiecutterGenerator
 from onboarding_agent.harness import Harness, SessionStore
 from onboarding_agent.logging_config import configure_logging, get_logger
 from onboarding_agent.publish import GitHubPublisher
 from onboarding_agent.telemetry import configure_telemetry
+from onboarding_agent.templates_registry import TemplateFetcher, TemplateRegistry
 from onboarding_agent.ui.views import ui_router
 
 _log = get_logger(__name__)
@@ -52,10 +53,16 @@ def build_harness(settings: Settings) -> tuple[Harness, bool]:
             settings.github_owner,
             private=settings.github_repo_private,
         )
+    registry = TemplateRegistry(settings.template_python_repo, settings.template_python_ref)
+    fetcher = TemplateFetcher(
+        settings.template_cache_dir,
+        token=settings.github_token.get_secret_value() if settings.github_token else None,
+    )
+    generator = CookiecutterGenerator(settings.workspace_root, registry, fetcher)
     harness = Harness(
         store=SessionStore(settings.session_ttl_seconds),
-        planner=build_planner(settings, cache),
-        generator=ProjectGenerator(settings.workspace_root),
+        planner=build_planner(settings, cache, generator.catalogue, generator.template_label),
+        generator=generator,
         ledger=ledger,
         publisher=publisher,
         max_prompt_chars=settings.max_prompt_chars,
