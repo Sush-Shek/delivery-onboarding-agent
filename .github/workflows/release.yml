@@ -49,7 +49,7 @@ jobs:
     env:
       ACR_NAME: ${{ vars.ACR_NAME }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           # Full history so that the ancestry check and the release notes can see main.
           fetch-depth: 0

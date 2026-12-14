@@ -52,7 +52,7 @@ jobs:
       run:
         working-directory: infra/terraform
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: hashicorp/setup-terraform@v3
@@ -104,7 +104,7 @@ jobs:
       # AcrPush and the AKS roles. Environment variables rank below -var-file, which does not set it.
       TF_VAR_deploy_principal_object_ids: ${{ vars.DEPLOY_PRINCIPAL_OBJECT_ID && format('["{0}"]', vars.DEPLOY_PRINCIPAL_OBJECT_ID) || '[]' }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: hashicorp/setup-terraform@v3
@@ -232,7 +232,7 @@ jobs:
       TF_STATE_KEY: ${{ vars.TF_STATE_KEY || 'delivery-onboarding-agent.tfstate' }}
       TF_VAR_deploy_principal_object_ids: ${{ vars.DEPLOY_PRINCIPAL_OBJECT_ID && format('["{0}"]', vars.DEPLOY_PRINCIPAL_OBJECT_ID) || '[]' }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: hashicorp/setup-terraform@v3
