@@ -1,0 +1,21 @@
+# Code owners are requested for review automatically, and branch protection can require their
+# approval ("Require review from Code Owners"). The last matching pattern wins.
+#
+# Replace OWNER with your GitHub user name (or a team, for example @your-org/platform) once, in
+# every line below. Until then GitHub reports "Unknown owner" for this file.
+
+*                      @Sush-Shek
+
+# Delivery pipeline, supply chain and security policy: changes here alter what is allowed to ship.
+/.github/              @Sush-Shek
+/scripts/              @Sush-Shek
+/Dockerfile            @Sush-Shek
+/.pre-commit-config.yaml @Sush-Shek
+/.gitleaks.toml        @Sush-Shek
+/.hadolint.yaml        @Sush-Shek
+/.checkov.yaml         @Sush-Shek
+/SECURITY.md           @Sush-Shek
+
+# Anything that changes what runs in Azure or in the cluster.
+/infra/                @Sush-Shek
+/deploy/               @Sush-Shek

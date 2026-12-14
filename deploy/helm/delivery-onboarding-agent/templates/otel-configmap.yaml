@@ -1,0 +1,51 @@
+{{- if eq .Values.otel.mode "sidecar" }}
+# OpenTelemetry Collector (contrib) running as a sidecar. Receives OTLP/HTTP from the app on
+# loopback and exports traces, metrics and logs to Application Insights. The connection string
+# is read from the environment (synced from Key Vault), never written to this ConfigMap.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "doa.fullname" . }}-otel
+  namespace: {{ include "doa.namespace" . }}
+  labels:
+    {{- include "doa.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: 127.0.0.1:4318
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_mib: {{ .Values.otel.collector.memoryLimitMiB }}
+        spike_limit_mib: {{ .Values.otel.collector.memorySpikeLimitMiB }}
+      batch:
+        send_batch_size: 512
+        timeout: 5s
+    exporters:
+      azuremonitor:
+        connection_string: ${env:APPLICATIONINSIGHTS_CONNECTION_STRING}
+    service:
+      extensions: [health_check]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [azuremonitor]
+        metrics:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [azuremonitor]
+        logs:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [azuremonitor]
+      telemetry:
+        logs:
+          level: info
+{{- end }}

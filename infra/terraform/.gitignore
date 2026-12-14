@@ -1,0 +1,22 @@
+# Terraform working files and local-only inputs. Never commit state, plans or personal values.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+plan.txt
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Local backend configuration and personal variable files (copy the *.example / env/*.tfvars).
+env/backend.hcl
+*.auto.tfvars
+*.auto.tfvars.json
+
+# Provider lock file: the repository-wide .gitignore excludes it. Commit it once generated for
+# every runner platform (terraform providers lock -platform=linux_amd64 -platform=windows_amd64
+# -platform=darwin_arm64) by uncommenting the next line.
+# !.terraform.lock.hcl

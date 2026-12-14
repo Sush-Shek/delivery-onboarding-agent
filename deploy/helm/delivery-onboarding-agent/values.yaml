@@ -1,0 +1,294 @@
+# Default values for the delivery-onboarding-agent chart.
+# Environment specific overrides live in values-dev.yaml, values-test.yaml and values-prod.yaml:
+#   helm upgrade --install delivery-onboarding-agent ./deploy/helm/delivery-onboarding-agent \
+#     -n onboarding --create-namespace -f deploy/helm/delivery-onboarding-agent/values-<env>.yaml \
+#     --set image.repository=<acr>.azurecr.io/delivery-onboarding-agent --set image.tag=<git-sha> \
+#     --set workloadIdentity.clientId=<uami-client-id> --set azure.tenantId=<tenant-id> \
+#     --set azure.keyVaultName=<key-vault-name> --set ingress.host=<fqdn>
+# The values marked "set by CD" below are placeholders that the pipeline overrides from the
+# Terraform outputs.
+
+nameOverride: ""
+fullnameOverride: ""
+
+# The Azure federated identity credential (Terraform, module "identity") trusts exactly this
+# namespace and service account name, so both are pinned here instead of following the release.
+namespaceOverride: onboarding
+
+# ---------------------------------------------------------------------------------------------
+# Image
+# ---------------------------------------------------------------------------------------------
+image:
+  # Set by CD: <acr login server>/delivery-onboarding-agent
+  repository: example.azurecr.io/delivery-onboarding-agent
+  # Empty = Chart.appVersion. CD passes the git SHA (immutable). Never use "latest": prod values
+  # pin a release tag and Checkov (CKV_K8S_14) fails the build otherwise.
+  tag: ""
+  # Optional immutable pin, e.g. "sha256:...". Takes precedence over the tag when set.
+  digest: ""
+  # Always so that a re-pushed mutable tag in dev is picked up and CKV_K8S_15 passes.
+  pullPolicy: Always
+# AKS pulls from ACR with the kubelet identity (AcrPull role, Terraform module "acr"), so no
+# image pull secret is needed.
+imagePullSecrets: []
+
+# Used only when autoscaling.enabled=false; with the HPA the min/max replicas apply instead.
+replicaCount: 2
+
+commonLabels: {}
+podLabels: {}
+podAnnotations: {}
+
+# ---------------------------------------------------------------------------------------------
+# Identity: Azure Workload Identity (federated, no secrets in the cluster)
+# ---------------------------------------------------------------------------------------------
+serviceAccount:
+  create: true
+  # Must match the subject of the federated credential: system:serviceaccount:onboarding:<name>
+  name: delivery-onboarding-agent
+  annotations: {}
+
+azure:
+  # Set by CD (terraform output tenant_id).
+  tenantId: "00000000-0000-0000-0000-000000000000"
+  # Set by CD (terraform output key_vault_name).
+  keyVaultName: "kv-doa-example"
+
+workloadIdentity:
+  # Set by CD (terraform output workload_identity_client_id).
+  clientId: "00000000-0000-0000-0000-000000000000"
+
+# ---------------------------------------------------------------------------------------------
+# Application configuration (non-secret, rendered into a ConfigMap and loaded with envFrom)
+# ---------------------------------------------------------------------------------------------
+config:
+  appEnv: dev            # dev | test | prod
+  logLevel: INFO
+  serviceName: delivery-onboarding-agent
+  cacheBackend: memory   # memory | redis (redis needs an image built with INSTALL_REDIS=true)
+  agentModel: claude-opus-5-5
+  # true forces the deterministic planner (no Anthropic calls). Handy until the real API key has
+  # been stored in Key Vault, because the Terraform placeholder value is not a valid key.
+  agentOffline: "false"
+  # The root filesystem is read-only and /tmp is an emptyDir, so every path the application
+  # writes to must live under /tmp. Audit events are also mirrored to stdout (logger "audit").
+  auditLogPath: /tmp/audit.jsonl
+  workspaceRoot: /tmp/workspace
+  githubOwner: ""
+  redisUrl: ""           # only for cacheBackend=redis; must not contain credentials
+  # Additional non-secret environment variables (name: value).
+  extraEnv: {}
+
+# ---------------------------------------------------------------------------------------------
+# Secrets: Key Vault -> Secrets Store CSI driver -> Kubernetes Secret -> environment variables
+# ---------------------------------------------------------------------------------------------
+secrets:
+  # Names of the Key Vault secrets (created as placeholders by Terraform, module "keyvault").
+  keyVaultSecretNames:
+    anthropicApiKey: anthropic-api-key
+    githubToken: github-token
+    appInsightsConnectionString: appinsights-connection-string
+  # ANTHROPIC_API_KEY is always mounted. GITHUB_TOKEN is optional: enable it only after a real
+  # token has been stored in Key Vault, otherwise the app would use the placeholder value.
+  githubToken:
+    enabled: false
+  # Mount point for the CSI volume. The mount is what triggers the sync to the Kubernetes Secret.
+  mountPath: /mnt/secrets-store
+
+# ---------------------------------------------------------------------------------------------
+# Telemetry (OTLP/HTTP)
+#   sidecar  (default) OpenTelemetry Collector (contrib) in the pod. The app exports OTLP/HTTP to
+#            127.0.0.1:4318 and the collector forwards traces, metrics and logs to Azure Monitor
+#            (Application Insights) with the connection string synced from Key Vault. Azure
+#            Monitor has no OTLP ingestion endpoint of its own, so a translating hop is required;
+#            the sidecar keeps the connection string out of the application and out of values.
+#   external a collector that already runs in the cluster. Set otel.endpoint.
+#   none     no endpoint is passed to the app.
+# ---------------------------------------------------------------------------------------------
+otel:
+  mode: sidecar
+  endpoint: ""           # only for mode=external, e.g. http://otel-collector.observability.svc:4318
+  collector:
+    image:
+      # Mirror to your ACR for private clusters; pin by tag (digest via Dependabot/Renovate).
+      repository: otel/opentelemetry-collector-contrib
+      tag: "0.140.0"
+      pullPolicy: Always
+    resources:
+      requests:
+        cpu: 50m
+        memory: 96Mi
+      limits:
+        cpu: 200m
+        memory: 192Mi
+    # Soft memory limit for the Go runtime and the collector's memory_limiter processor (MiB).
+    memoryLimitMiB: 150
+    memorySpikeLimitMiB: 30
+
+# ---------------------------------------------------------------------------------------------
+# Workload
+# ---------------------------------------------------------------------------------------------
+containerPort: 8080
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+# Writable scratch space (the root filesystem is read-only).
+tmpVolume:
+  sizeLimit: 256Mi
+
+# Health endpoints of the application. The startup probe gives the app up to
+# failureThreshold * periodSeconds to boot before liveness takes over.
+startupProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 2
+  timeoutSeconds: 2
+  failureThreshold: 30
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 15
+  timeoutSeconds: 3
+  failureThreshold: 3
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: http
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+terminationGracePeriodSeconds: 30
+
+# Pod level. UID 10001 matches the "app" user in the Dockerfile.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+# Container level (applied to the app and the collector sidecar).
+containerSecurityContext:
+  privileged: false
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  capabilities:
+    drop:
+      - ALL
+  seccompProfile:
+    type: RuntimeDefault
+
+# Spread replicas over zones and nodes. ScheduleAnyway keeps single-zone dev clusters schedulable.
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# ---------------------------------------------------------------------------------------------
+# Availability
+# ---------------------------------------------------------------------------------------------
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 4
+  targetCPUUtilizationPercentage: 70
+  # Leave 0 to disable the memory metric.
+  targetMemoryUtilizationPercentage: 0
+
+# Exactly one of minAvailable / maxUnavailable is rendered (minAvailable wins when both are set).
+podDisruptionBudget:
+  enabled: true
+  minAvailable: ""
+  maxUnavailable: 1
+
+# ---------------------------------------------------------------------------------------------
+# Networking
+# ---------------------------------------------------------------------------------------------
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+
+ingress:
+  enabled: true
+  className: nginx
+  # Overridden per environment (or by CD from the Terraform output ingress_fqdn).
+  host: onboarding.example.com
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    # LLM planning calls can take a while.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-body-size: 2m
+  tls:
+    enabled: true
+    # cert-manager ClusterIssuer; "letsencrypt-staging" is recommended for dev.
+    clusterIssuer: letsencrypt-prod
+    secretName: ""       # empty = <fullname>-tls
+
+networkPolicy:
+  enabled: true
+  # Namespace of the ingress controller that may reach the pods.
+  ingressNamespace: ingress-nginx
+  # Allow the "helm test" pod (label app.kubernetes.io/component=helm-test) in the same namespace.
+  allowHelmTest: true
+  dns:
+    namespace: kube-system
+    podLabels:
+      k8s-app: kube-dns
+  egress:
+    # Anthropic API, GitHub API and (sidecar mode) Azure Monitor ingestion are all HTTPS.
+    https:
+      enabled: true
+      cidr: 0.0.0.0/0
+      # Keep the pods away from the VNet, other pods, the node and the metadata endpoint.
+      exceptCidrs:
+        - 10.0.0.0/8
+        - 172.16.0.0/12
+        - 192.168.0.0/16
+        - 169.254.0.0/16
+    # mode=external only: where the shared collector lives.
+    otelCollector:
+      namespace: observability
+      podLabels:
+        app.kubernetes.io/name: opentelemetry-collector
+      port: 4318
+    # Raw additional egress rules (list of NetworkPolicyEgressRule), e.g. a Redis cache.
+    extraRules: []
+
+# ---------------------------------------------------------------------------------------------
+# helm test
+# ---------------------------------------------------------------------------------------------
+test:
+  enabled: true
+  image:
+    # Mirror to ACR if the cluster restricts registries (Azure Policy "allowed images").
+    repository: curlimages/curl
+    tag: "8.14.1"
+    pullPolicy: Always
+  resources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+    limits:
+      cpu: 100m
+      memory: 64Mi

@@ -1,0 +1,169 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "doa.fullname" . }}
+  namespace: {{ include "doa.namespace" . }}
+  labels:
+    {{- include "doa.labels" . | nindent 4 }}
+  annotations:
+    # Deliberate Checkov exceptions (the Checkov Kubernetes runner reads these annotations).
+    checkov.io/skip1: "CKV_K8S_35=The application contract requires ANTHROPIC_API_KEY/GITHUB_TOKEN as environment variables; values come from a Key Vault synced Secret, never from the chart or the image"
+    checkov.io/skip2: "CKV_K8S_43=Images are pinned by immutable tag (git SHA / release); set image.digest to pin by digest as well"
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "doa.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        # Roll the pods when the non-secret configuration changes.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if eq .Values.otel.mode "sidecar" }}
+        checksum/otel-config: {{ include (print $.Template.BasePath "/otel-configmap.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        # azure.workload.identity/use makes the webhook inject the federated token volume.
+        {{- include "doa.podLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "doa.serviceAccountName" . }}
+      # Workload identity projects its own token; the default API token is not needed.
+      automountServiceAccountToken: false
+      # No <SERVICE>_PORT style variables: the application is configured explicitly.
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: app
+          image: {{ include "doa.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.containerPort }}
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: {{ include "doa.fullname" . }}
+          env:
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "doa.secretName" . }}
+                  key: ANTHROPIC_API_KEY
+            {{- if .Values.secrets.githubToken.enabled }}
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "doa.secretName" . }}
+                  key: GITHUB_TOKEN
+            {{- end }}
+          startupProbe:
+            {{- toYaml .Values.startupProbe | nindent 12 }}
+          livenessProbe:
+            {{- toYaml .Values.livenessProbe | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.readinessProbe | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            # Mounting the CSI volume is what makes the driver sync the Kubernetes Secret.
+            - name: secrets-store
+              mountPath: {{ .Values.secrets.mountPath }}
+              readOnly: true
+        {{- if eq .Values.otel.mode "sidecar" }}
+        - name: otel-collector
+          image: {{ printf "%s:%s" .Values.otel.collector.image.repository .Values.otel.collector.image.tag | quote }}
+          imagePullPolicy: {{ .Values.otel.collector.image.pullPolicy }}
+          args:
+            - --config=/etc/otelcol/config.yaml
+          env:
+            - name: APPLICATIONINSIGHTS_CONNECTION_STRING
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "doa.secretName" . }}
+                  key: APPLICATIONINSIGHTS_CONNECTION_STRING
+            - name: GOMEMLIMIT
+              value: {{ printf "%dMiB" (int .Values.otel.collector.memoryLimitMiB) | quote }}
+          ports:
+            - name: otel-health
+              containerPort: 13133
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /
+              port: otel-health
+            periodSeconds: 20
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /
+              port: otel-health
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml .Values.otel.collector.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            - name: otel-config
+              mountPath: /etc/otelcol
+              readOnly: true
+        {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.tmpVolume.sizeLimit }}
+        - name: secrets-store
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: {{ include "doa.fullname" . }}
+        {{- if eq .Values.otel.mode "sidecar" }}
+        - name: otel-config
+          configMap:
+            name: {{ include "doa.fullname" . }}-otel
+        {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- range . }}
+        - maxSkew: {{ .maxSkew }}
+          topologyKey: {{ .topologyKey }}
+          whenUnsatisfiable: {{ .whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "doa.selectorLabels" $ | nindent 14 }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

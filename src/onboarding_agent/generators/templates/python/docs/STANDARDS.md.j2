@@ -1,0 +1,18 @@
+# Python standards for << name >>
+
+These rules apply to every Python project onboarded through the delivery onboarding agent. Each rule names the tool that enforces it in CI and in pre-commit.
+
+| Rule | Enforced by |
+|---|---|
+<% for s in standards %>| << s >> | see tool set below |
+<% endfor %>
+
+## Tool set
+
+<% for t in tools %>- << t >>
+<% endfor %>
+## Pipeline stages
+
+<% for stage in pipeline_stages %>1. << stage >>
+<% endfor %>
+Additional tools may be introduced only when a rule above cannot be met with this set, and the introduction must be recorded in this file.

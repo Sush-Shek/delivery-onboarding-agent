@@ -1,0 +1,747 @@
+# Continuous delivery: build once, sign, then promote the same immutable image digest through
+# dev -> test -> prod. Authentication to Azure is OIDC only (no stored credentials); every deploy
+# verifies the Sigstore signature before touching the cluster and leaves an audit record in the
+# job summary. See docs/PIPELINE.md for the required GitHub environments, variables and secrets.
+name: CD
+
+on:
+  push:
+    branches: [main]
+    # Documentation-only commits do not change what runs in the cluster.
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - LICENSE
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: >-
+          Promote the current main commit up to this environment. The path is always
+          dev -> test -> prod, so choosing prod also deploys dev and test first.
+        type: choice
+        options: [dev, test, prod]
+        default: dev
+
+permissions:
+  contents: read
+
+# No workflow-level concurrency group on purpose: a run that waits for the prod approval would
+# otherwise block every later dev deploy. Deploys are serialised per environment instead (see the
+# job-level groups); a newer commit waiting for approval replaces an older pending one.
+
+env:
+  IMAGE_NAME: delivery-onboarding-agent
+  CHART_DIR: deploy/helm/delivery-onboarding-agent
+  HELM_RELEASE: delivery-onboarding-agent
+  # Helm 3 keeps the --atomic flag; on Helm 4 use --rollback-on-failure instead.
+  HELM_VERSION: v3.22.2
+  PYTHON_VERSION: "3.12"
+  UV_LOCKED: "1"
+
+jobs:
+  verify-ci:
+    name: Require green CI for this commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      # CI and CD start on the same push. Instead of re-running every gate here, wait for the
+      # aggregate `CI success` check of ci.yml on this exact commit and refuse to continue unless
+      # it succeeded.
+      - name: Wait for the CI success check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::CD only deploys commits on main (ref is ${GITHUB_REF})"
+            exit 1
+          fi
+          deadline=$((SECONDS + 45 * 60))
+          while true; do
+            conclusion="$(gh api "repos/${REPO}/commits/${SHA}/check-runs?per_page=100" \
+              --jq '[.check_runs[] | select(.name == "CI success")] | sort_by(.started_at) | last | .conclusion // "pending"')"
+            echo "CI success conclusion for ${SHA}: ${conclusion}"
+            case "$conclusion" in
+              success) exit 0 ;;
+              pending) ;;
+              *) echo "::error::CI did not succeed for ${SHA} (${conclusion}); refusing to deploy"; exit 1 ;;
+            esac
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::timed out waiting for CI on ${SHA}"
+              exit 1
+            fi
+            sleep 30
+          done
+
+  build-and-push:
+    name: Build, push and sign image
+    needs: verify-ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # Azure OIDC login and Sigstore keyless signing both exchange the GitHub OIDC token.
+      id-token: write
+    outputs:
+      repository: ${{ steps.ref.outputs.repository }}
+      digest: ${{ steps.build.outputs.digest }}
+    env:
+      ACR_NAME: ${{ vars.ACR_NAME }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      # Runs on main without a GitHub environment, so it matches the federated credential for
+      # ref:refs/heads/main created by scripts/bootstrap_azure_oidc.sh.
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Resolve image repository
+        id: ref
+        run: |
+          set -euo pipefail
+          if [ -z "$ACR_NAME" ]; then
+            echo "::error::repository variable ACR_NAME is not set"
+            exit 1
+          fi
+          echo "repository=${ACR_NAME}.azurecr.io/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+      - name: Log in to ACR
+        run: az acr login --name "$ACR_NAME"
+      - uses: docker/setup-buildx-action@v3
+      # Two tags, one digest: the immutable git SHA that every environment deploys, and the
+      # floating latest-dev that marks the newest candidate. latest-test / latest-prod are moved
+      # by the deploy jobs only after the image has actually been deployed there.
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          tags: |
+            ${{ steps.ref.outputs.repository }}:${{ github.sha }}
+            ${{ steps.ref.outputs.repository }}:latest-dev
+          build-args: |
+            REVISION=${{ github.sha }}
+            SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
+            VERSION=${{ github.sha }}
+          provenance: mode=max
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: sigstore/cosign-installer@v3
+      # Keyless: the signing identity is this workflow run, recorded in the Sigstore transparency
+      # log. Deploy jobs verify exactly that identity before rolling out.
+      - name: Sign image (cosign keyless)
+        env:
+          REPOSITORY: ${{ steps.ref.outputs.repository }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes "${REPOSITORY}@${DIGEST}"
+          {
+            echo "### Image published and signed"
+            echo
+            echo "- Repository: \`${REPOSITORY}\`"
+            echo "- Digest: \`${DIGEST}\`"
+            echo "- Tags: \`${GITHUB_SHA}\`, \`latest-dev\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-dev:
+    name: Deploy to dev
+    needs: build-and-push
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: dev
+    # One deploy at a time per environment; never cancel a deploy that is in flight.
+    concurrency:
+      group: cd-dev
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ENVIRONMENT: dev
+      ACR_NAME: ${{ vars.ACR_NAME }}
+      AKS_RESOURCE_GROUP: ${{ vars.AKS_RESOURCE_GROUP }}
+      AKS_CLUSTER_NAME: ${{ vars.AKS_CLUSTER_NAME }}
+      # The chart pins namespaceOverride to "onboarding" (the federated identity trusts it).
+      K8S_NAMESPACE: ${{ vars.K8S_NAMESPACE || 'onboarding' }}
+      # Placeholders the chart expects CD to fill in; they are the Terraform outputs of the
+      # environment (workload_identity_client_id, key_vault_name, ingress_fqdn).
+      WORKLOAD_IDENTITY_CLIENT_ID: ${{ vars.WORKLOAD_IDENTITY_CLIENT_ID }}
+      KEY_VAULT_NAME: ${{ vars.KEY_VAULT_NAME }}
+      INGRESS_HOST: ${{ vars.INGRESS_HOST }}
+      # Optional. When set, smoke tests call this URL (for example the ingress) instead of using
+      # kubectl port-forward.
+      SMOKE_BASE_URL: ${{ vars.SMOKE_BASE_URL }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      IMAGE_REPO: ${{ needs.build-and-push.outputs.repository }}
+      IMAGE_DIGEST: ${{ needs.build-and-push.outputs.digest }}
+      IMAGE_TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check required configuration
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in ACR_NAME AKS_RESOURCE_GROUP AKS_CLUSTER_NAME IMAGE_REPO IMAGE_DIGEST AZURE_TENANT_ID; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::${name} is empty (set the variable or secret for the '${ENVIRONMENT}' environment)"
+              missing=1
+            fi
+          done
+          exit "$missing"
+      # Uses the environment subject (repo:<owner>/<repo>:environment:dev) of the federated
+      # credential; environment secrets override the repository-level ones of the same name.
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: sigstore/cosign-installer@v3
+      # Admission check in the pipeline: only an image signed by the keyless identity of cd.yml
+      # on main may be deployed. A tampered or foreign image fails here, before any cluster change.
+      - name: Verify image signature
+        run: |
+          set -euo pipefail
+          az acr login --name "$ACR_NAME"
+          cosign verify "${IMAGE_REPO}@${IMAGE_DIGEST}" \
+            --certificate-identity-regexp "^https://github\.com/${GITHUB_REPOSITORY}/\.github/workflows/cd\.yml@refs/heads/main$" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          echo "signature verified for ${IMAGE_REPO}@${IMAGE_DIGEST}"
+      - name: Get AKS credentials
+        run: |
+          set -euo pipefail
+          az aks get-credentials --resource-group "$AKS_RESOURCE_GROUP" --name "$AKS_CLUSTER_NAME" --overwrite-existing
+          # Clusters with Entra ID integration need kubelogin to reuse the az login token.
+          if ! command -v kubelogin > /dev/null; then
+            mkdir -p "$HOME/.local/bin"
+            az aks install-cli --install-location "$HOME/.local/bin/kubectl" \
+              --kubelogin-install-location "$HOME/.local/bin/kubelogin"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
+          kubelogin convert-kubeconfig -l azurecli
+      # --atomic rolls the release back to the previous revision if the upgrade does not become
+      # ready within the timeout (this is the rollback path; no separate rollback job exists).
+      # --set-string keeps a SHA made only of digits and "e" from being parsed as a number.
+      - name: Helm upgrade --install
+        id: helm
+        run: |
+          set -euo pipefail
+          args=(
+            upgrade --install "$HELM_RELEASE" "$CHART_DIR"
+            --namespace "$K8S_NAMESPACE" --create-namespace
+            --values "$CHART_DIR/values-${ENVIRONMENT}.yaml"
+            --set-string "image.repository=${IMAGE_REPO}"
+            --set-string "image.tag=${IMAGE_TAG}"
+            --set-string "image.digest=${IMAGE_DIGEST}"
+            --set-string "azure.tenantId=${AZURE_TENANT_ID}"
+            --atomic --wait --timeout 10m
+          )
+          for pair in \
+            "workloadIdentity.clientId=${WORKLOAD_IDENTITY_CLIENT_ID:-}" \
+            "azure.keyVaultName=${KEY_VAULT_NAME:-}" \
+            "ingress.host=${INGRESS_HOST:-}"; do
+            if [ -n "${pair#*=}" ]; then
+              args+=(--set-string "$pair")
+            fi
+          done
+          helm "${args[@]}"
+          chart_version="$(helm show chart "$CHART_DIR" | sed -n 's/^version: *//p')"
+          revision="$(helm history "$HELM_RELEASE" --namespace "$K8S_NAMESPACE" --max 1 --output json | jq -r '.[0].revision')"
+          echo "chart_version=${chart_version}" >> "$GITHUB_OUTPUT"
+          echo "helm_revision=${revision}" >> "$GITHUB_OUTPUT"
+      - name: Smoke test (/healthz, /readyz)
+        run: |
+          set -euo pipefail
+          if [ -n "${SMOKE_BASE_URL:-}" ]; then
+            base_url="${SMOKE_BASE_URL%/}"
+          else
+            kubectl --namespace "$K8S_NAMESPACE" port-forward "deployment/${HELM_RELEASE}" 18080:8080 > port-forward.log 2>&1 &
+            forward_pid=$!
+            trap 'kill "$forward_pid" 2> /dev/null || true' EXIT
+            base_url="http://127.0.0.1:18080"
+            for _ in $(seq 1 30); do
+              if curl --silent --output /dev/null --max-time 2 "${base_url}/healthz"; then break; fi
+              sleep 1
+            done
+          fi
+          for path in /healthz /readyz; do
+            echo "GET ${base_url}${path}"
+            curl --fail --silent --show-error --retry 10 --retry-delay 3 --retry-all-errors \
+              --max-time 10 "${base_url}${path}"
+            echo
+          done
+      - name: Diagnostics on failure
+        if: ${{ failure() }}
+        continue-on-error: true
+        run: |
+          helm history "$HELM_RELEASE" --namespace "$K8S_NAMESPACE" || true
+          kubectl --namespace "$K8S_NAMESPACE" get pods,events --sort-by=.lastTimestamp || true
+          kubectl --namespace "$K8S_NAMESPACE" describe deployment "$HELM_RELEASE" || true
+      # Audit record: who deployed which digest of which chart to which environment, and whether
+      # it succeeded (a failed --atomic upgrade has already been rolled back at this point).
+      - name: Record deployment audit
+        if: ${{ always() }}
+        env:
+          JOB_STATUS: ${{ job.status }}
+          CHART_VERSION: ${{ steps.helm.outputs.chart_version }}
+          HELM_REVISION: ${{ steps.helm.outputs.helm_revision }}
+          TRIGGER: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          chart="delivery-onboarding-agent ${CHART_VERSION:-unknown}"
+          line="$(jq -cn \
+            --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg environment "$ENVIRONMENT" \
+            --arg status "$JOB_STATUS" \
+            --arg image "${IMAGE_REPO}@${IMAGE_DIGEST}" \
+            --arg tag "$IMAGE_TAG" \
+            --arg chart "$chart" \
+            --arg revision "${HELM_REVISION:-unknown}" \
+            --arg actor "$GITHUB_ACTOR" \
+            --arg trigger "$TRIGGER" \
+            --arg run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            '{event: "deploy", ts: $ts, environment: $environment, status: $status, image: $image, tag: $tag, chart: $chart, helm_revision: $revision, actor: $actor, trigger: $trigger, run: $run}')"
+          echo "audit ${line}"
+          {
+            echo "### Deployment audit: ${ENVIRONMENT} (${JOB_STATUS})"
+            echo
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Environment | ${ENVIRONMENT} |"
+            echo "| Status | ${JOB_STATUS} |"
+            echo "| Image digest | \`${IMAGE_DIGEST}\` |"
+            echo "| Image | \`${IMAGE_REPO}:${IMAGE_TAG}\` |"
+            echo "| Chart | ${chart} (helm revision ${HELM_REVISION:-unknown}) |"
+            echo "| Actor | ${GITHUB_ACTOR} (${TRIGGER}) |"
+            echo "| Commit | ${GITHUB_SHA} |"
+            echo
+            echo '```json'
+            echo "$line"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-test:
+    name: Deploy to test
+    needs: [build-and-push, deploy-dev]
+    if: ${{ github.event_name == 'push' || inputs.environment == 'test' || inputs.environment == 'prod' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: test
+    # One deploy at a time per environment; never cancel a deploy that is in flight.
+    concurrency:
+      group: cd-test
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ENVIRONMENT: test
+      ACR_NAME: ${{ vars.ACR_NAME }}
+      AKS_RESOURCE_GROUP: ${{ vars.AKS_RESOURCE_GROUP }}
+      AKS_CLUSTER_NAME: ${{ vars.AKS_CLUSTER_NAME }}
+      # The chart pins namespaceOverride to "onboarding" (the federated identity trusts it).
+      K8S_NAMESPACE: ${{ vars.K8S_NAMESPACE || 'onboarding' }}
+      # Placeholders the chart expects CD to fill in; they are the Terraform outputs of the
+      # environment (workload_identity_client_id, key_vault_name, ingress_fqdn).
+      WORKLOAD_IDENTITY_CLIENT_ID: ${{ vars.WORKLOAD_IDENTITY_CLIENT_ID }}
+      KEY_VAULT_NAME: ${{ vars.KEY_VAULT_NAME }}
+      INGRESS_HOST: ${{ vars.INGRESS_HOST }}
+      # Optional. When set, smoke tests call this URL (for example the ingress) instead of using
+      # kubectl port-forward.
+      SMOKE_BASE_URL: ${{ vars.SMOKE_BASE_URL }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      IMAGE_REPO: ${{ needs.build-and-push.outputs.repository }}
+      IMAGE_DIGEST: ${{ needs.build-and-push.outputs.digest }}
+      IMAGE_TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check required configuration
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in ACR_NAME AKS_RESOURCE_GROUP AKS_CLUSTER_NAME IMAGE_REPO IMAGE_DIGEST AZURE_TENANT_ID; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::${name} is empty (set the variable or secret for the '${ENVIRONMENT}' environment)"
+              missing=1
+            fi
+          done
+          exit "$missing"
+      # Uses the environment subject (repo:<owner>/<repo>:environment:test) of the federated
+      # credential; environment secrets override the repository-level ones of the same name.
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: sigstore/cosign-installer@v3
+      # Admission check in the pipeline: only an image signed by the keyless identity of cd.yml
+      # on main may be deployed. A tampered or foreign image fails here, before any cluster change.
+      - name: Verify image signature
+        run: |
+          set -euo pipefail
+          az acr login --name "$ACR_NAME"
+          cosign verify "${IMAGE_REPO}@${IMAGE_DIGEST}" \
+            --certificate-identity-regexp "^https://github\.com/${GITHUB_REPOSITORY}/\.github/workflows/cd\.yml@refs/heads/main$" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          echo "signature verified for ${IMAGE_REPO}@${IMAGE_DIGEST}"
+      - name: Get AKS credentials
+        run: |
+          set -euo pipefail
+          az aks get-credentials --resource-group "$AKS_RESOURCE_GROUP" --name "$AKS_CLUSTER_NAME" --overwrite-existing
+          # Clusters with Entra ID integration need kubelogin to reuse the az login token.
+          if ! command -v kubelogin > /dev/null; then
+            mkdir -p "$HOME/.local/bin"
+            az aks install-cli --install-location "$HOME/.local/bin/kubectl" \
+              --kubelogin-install-location "$HOME/.local/bin/kubelogin"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
+          kubelogin convert-kubeconfig -l azurecli
+      # --atomic rolls the release back to the previous revision if the upgrade does not become
+      # ready within the timeout (this is the rollback path; no separate rollback job exists).
+      # --set-string keeps a SHA made only of digits and "e" from being parsed as a number.
+      - name: Helm upgrade --install
+        id: helm
+        run: |
+          set -euo pipefail
+          args=(
+            upgrade --install "$HELM_RELEASE" "$CHART_DIR"
+            --namespace "$K8S_NAMESPACE" --create-namespace
+            --values "$CHART_DIR/values-${ENVIRONMENT}.yaml"
+            --set-string "image.repository=${IMAGE_REPO}"
+            --set-string "image.tag=${IMAGE_TAG}"
+            --set-string "image.digest=${IMAGE_DIGEST}"
+            --set-string "azure.tenantId=${AZURE_TENANT_ID}"
+            --atomic --wait --timeout 10m
+          )
+          for pair in \
+            "workloadIdentity.clientId=${WORKLOAD_IDENTITY_CLIENT_ID:-}" \
+            "azure.keyVaultName=${KEY_VAULT_NAME:-}" \
+            "ingress.host=${INGRESS_HOST:-}"; do
+            if [ -n "${pair#*=}" ]; then
+              args+=(--set-string "$pair")
+            fi
+          done
+          helm "${args[@]}"
+          chart_version="$(helm show chart "$CHART_DIR" | sed -n 's/^version: *//p')"
+          revision="$(helm history "$HELM_RELEASE" --namespace "$K8S_NAMESPACE" --max 1 --output json | jq -r '.[0].revision')"
+          echo "chart_version=${chart_version}" >> "$GITHUB_OUTPUT"
+          echo "helm_revision=${revision}" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --all-extras --dev
+      - name: Smoke and integration tests
+        run: |
+          set -euo pipefail
+          if [ -n "${SMOKE_BASE_URL:-}" ]; then
+            base_url="${SMOKE_BASE_URL%/}"
+          else
+            kubectl --namespace "$K8S_NAMESPACE" port-forward "deployment/${HELM_RELEASE}" 18080:8080 > port-forward.log 2>&1 &
+            forward_pid=$!
+            trap 'kill "$forward_pid" 2> /dev/null || true' EXIT
+            base_url="http://127.0.0.1:18080"
+            for _ in $(seq 1 30); do
+              if curl --silent --output /dev/null --max-time 2 "${base_url}/healthz"; then break; fi
+              sleep 1
+            done
+          fi
+          for path in /healthz /readyz; do
+            echo "GET ${base_url}${path}"
+            curl --fail --silent --show-error --retry 10 --retry-delay 3 --retry-all-errors \
+              --max-time 10 "${base_url}${path}"
+            echo
+          done
+          # --no-cov: the coverage floor in addopts applies to the unit test run, not to a remote
+          # smoke run that executes almost none of the package.
+          TARGET_URL="$base_url" uv run pytest tests/integration -m smoke --no-cov
+      # Moves the floating latest-test tag only now that this exact digest has been deployed and
+      # verified here, so the tag always means "what runs in test" (or ran last).
+      - name: Tag image as latest-test
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --tag "${IMAGE_REPO}:latest-test" "${IMAGE_REPO}@${IMAGE_DIGEST}"
+      - name: Diagnostics on failure
+        if: ${{ failure() }}
+        continue-on-error: true
+        run: |
+          helm history "$HELM_RELEASE" --namespace "$K8S_NAMESPACE" || true
+          kubectl --namespace "$K8S_NAMESPACE" get pods,events --sort-by=.lastTimestamp || true
+          kubectl --namespace "$K8S_NAMESPACE" describe deployment "$HELM_RELEASE" || true
+      # Audit record: who deployed which digest of which chart to which environment, and whether
+      # it succeeded (a failed --atomic upgrade has already been rolled back at this point).
+      - name: Record deployment audit
+        if: ${{ always() }}
+        env:
+          JOB_STATUS: ${{ job.status }}
+          CHART_VERSION: ${{ steps.helm.outputs.chart_version }}
+          HELM_REVISION: ${{ steps.helm.outputs.helm_revision }}
+          TRIGGER: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          chart="delivery-onboarding-agent ${CHART_VERSION:-unknown}"
+          line="$(jq -cn \
+            --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg environment "$ENVIRONMENT" \
+            --arg status "$JOB_STATUS" \
+            --arg image "${IMAGE_REPO}@${IMAGE_DIGEST}" \
+            --arg tag "$IMAGE_TAG" \
+            --arg chart "$chart" \
+            --arg revision "${HELM_REVISION:-unknown}" \
+            --arg actor "$GITHUB_ACTOR" \
+            --arg trigger "$TRIGGER" \
+            --arg run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            '{event: "deploy", ts: $ts, environment: $environment, status: $status, image: $image, tag: $tag, chart: $chart, helm_revision: $revision, actor: $actor, trigger: $trigger, run: $run}')"
+          echo "audit ${line}"
+          {
+            echo "### Deployment audit: ${ENVIRONMENT} (${JOB_STATUS})"
+            echo
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Environment | ${ENVIRONMENT} |"
+            echo "| Status | ${JOB_STATUS} |"
+            echo "| Image digest | \`${IMAGE_DIGEST}\` |"
+            echo "| Image | \`${IMAGE_REPO}:${IMAGE_TAG}\` |"
+            echo "| Chart | ${chart} (helm revision ${HELM_REVISION:-unknown}) |"
+            echo "| Actor | ${GITHUB_ACTOR} (${TRIGGER}) |"
+            echo "| Commit | ${GITHUB_SHA} |"
+            echo
+            echo '```json'
+            echo "$line"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-prod:
+    name: Deploy to prod
+    needs: [build-and-push, deploy-test]
+    if: ${{ github.event_name == 'push' || inputs.environment == 'prod' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: prod
+    # One deploy at a time per environment; never cancel a deploy that is in flight.
+    concurrency:
+      group: cd-prod
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ENVIRONMENT: prod
+      ACR_NAME: ${{ vars.ACR_NAME }}
+      AKS_RESOURCE_GROUP: ${{ vars.AKS_RESOURCE_GROUP }}
+      AKS_CLUSTER_NAME: ${{ vars.AKS_CLUSTER_NAME }}
+      # The chart pins namespaceOverride to "onboarding" (the federated identity trusts it).
+      K8S_NAMESPACE: ${{ vars.K8S_NAMESPACE || 'onboarding' }}
+      # Placeholders the chart expects CD to fill in; they are the Terraform outputs of the
+      # environment (workload_identity_client_id, key_vault_name, ingress_fqdn).
+      WORKLOAD_IDENTITY_CLIENT_ID: ${{ vars.WORKLOAD_IDENTITY_CLIENT_ID }}
+      KEY_VAULT_NAME: ${{ vars.KEY_VAULT_NAME }}
+      INGRESS_HOST: ${{ vars.INGRESS_HOST }}
+      # Optional. When set, smoke tests call this URL (for example the ingress) instead of using
+      # kubectl port-forward.
+      SMOKE_BASE_URL: ${{ vars.SMOKE_BASE_URL }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      IMAGE_REPO: ${{ needs.build-and-push.outputs.repository }}
+      IMAGE_DIGEST: ${{ needs.build-and-push.outputs.digest }}
+      IMAGE_TAG: ${{ github.sha }}
+    steps:
+      # The GitHub environment `prod` must have required reviewers: the job pauses here until
+      # they approve, and nothing below runs (not even the Azure login) before that.
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check required configuration
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in ACR_NAME AKS_RESOURCE_GROUP AKS_CLUSTER_NAME IMAGE_REPO IMAGE_DIGEST AZURE_TENANT_ID; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::${name} is empty (set the variable or secret for the '${ENVIRONMENT}' environment)"
+              missing=1
+            fi
+          done
+          exit "$missing"
+      # Uses the environment subject (repo:<owner>/<repo>:environment:prod) of the federated
+      # credential; environment secrets override the repository-level ones of the same name.
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: sigstore/cosign-installer@v3
+      # Admission check in the pipeline: only an image signed by the keyless identity of cd.yml
+      # on main may be deployed. A tampered or foreign image fails here, before any cluster change.
+      - name: Verify image signature
+        run: |
+          set -euo pipefail
+          az acr login --name "$ACR_NAME"
+          cosign verify "${IMAGE_REPO}@${IMAGE_DIGEST}" \
+            --certificate-identity-regexp "^https://github\.com/${GITHUB_REPOSITORY}/\.github/workflows/cd\.yml@refs/heads/main$" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          echo "signature verified for ${IMAGE_REPO}@${IMAGE_DIGEST}"
+      - name: Get AKS credentials
+        run: |
+          set -euo pipefail
+          az aks get-credentials --resource-group "$AKS_RESOURCE_GROUP" --name "$AKS_CLUSTER_NAME" --overwrite-existing
+          # Clusters with Entra ID integration need kubelogin to reuse the az login token.
+          if ! command -v kubelogin > /dev/null; then
+            mkdir -p "$HOME/.local/bin"
+            az aks install-cli --install-location "$HOME/.local/bin/kubectl" \
+              --kubelogin-install-location "$HOME/.local/bin/kubelogin"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
+          kubelogin convert-kubeconfig -l azurecli
+      # --atomic rolls the release back to the previous revision if the upgrade does not become
+      # ready within the timeout (this is the rollback path; no separate rollback job exists).
+      # --set-string keeps a SHA made only of digits and "e" from being parsed as a number.
+      - name: Helm upgrade --install
+        id: helm
+        run: |
+          set -euo pipefail
+          args=(
+            upgrade --install "$HELM_RELEASE" "$CHART_DIR"
+            --namespace "$K8S_NAMESPACE" --create-namespace
+            --values "$CHART_DIR/values-${ENVIRONMENT}.yaml"
+            --set-string "image.repository=${IMAGE_REPO}"
+            --set-string "image.tag=${IMAGE_TAG}"
+            --set-string "image.digest=${IMAGE_DIGEST}"
+            --set-string "azure.tenantId=${AZURE_TENANT_ID}"
+            --atomic --wait --timeout 10m
+          )
+          for pair in \
+            "workloadIdentity.clientId=${WORKLOAD_IDENTITY_CLIENT_ID:-}" \
+            "azure.keyVaultName=${KEY_VAULT_NAME:-}" \
+            "ingress.host=${INGRESS_HOST:-}"; do
+            if [ -n "${pair#*=}" ]; then
+              args+=(--set-string "$pair")
+            fi
+          done
+          helm "${args[@]}"
+          chart_version="$(helm show chart "$CHART_DIR" | sed -n 's/^version: *//p')"
+          revision="$(helm history "$HELM_RELEASE" --namespace "$K8S_NAMESPACE" --max 1 --output json | jq -r '.[0].revision')"
+          echo "chart_version=${chart_version}" >> "$GITHUB_OUTPUT"
+          echo "helm_revision=${revision}" >> "$GITHUB_OUTPUT"
+      - name: Smoke test and post-deploy verification
+        run: |
+          set -euo pipefail
+          if [ -n "${SMOKE_BASE_URL:-}" ]; then
+            base_url="${SMOKE_BASE_URL%/}"
+          else
+            kubectl --namespace "$K8S_NAMESPACE" port-forward "deployment/${HELM_RELEASE}" 18080:8080 > port-forward.log 2>&1 &
+            forward_pid=$!
+            trap 'kill "$forward_pid" 2> /dev/null || true' EXIT
+            base_url="http://127.0.0.1:18080"
+            for _ in $(seq 1 30); do
+              if curl --silent --output /dev/null --max-time 2 "${base_url}/healthz"; then break; fi
+              sleep 1
+            done
+          fi
+          for path in /healthz /readyz; do
+            echo "GET ${base_url}${path}"
+            curl --fail --silent --show-error --retry 10 --retry-delay 3 --retry-all-errors \
+              --max-time 10 "${base_url}${path}"
+            echo
+          done
+          # Post-deploy verification 1: every running container of our image uses exactly the
+          # digest that was signed and verified, not a stale or substituted image.
+          images="$(kubectl --namespace "$K8S_NAMESPACE" get pods \
+            --selector "app.kubernetes.io/instance=${HELM_RELEASE}" \
+            --output jsonpath='{range .items[*].status.containerStatuses[*]}{.imageID}{"\n"}{end}')"
+          ours="$(printf '%s\n' "$images" | grep -F "$IMAGE_REPO" || true)"
+          if [ -z "$ours" ]; then
+            echo "::error::no running container uses ${IMAGE_REPO}"
+            exit 1
+          fi
+          if printf '%s\n' "$ours" | grep -vF "$IMAGE_DIGEST" > /dev/null; then
+            echo "::error::a running container does not use ${IMAGE_DIGEST}"
+            printf '%s\n' "$ours"
+            exit 1
+          fi
+          echo "all running containers use ${IMAGE_DIGEST}"
+          # Post-deploy verification 2: the chart's own test pod calls /healthz and /readyz
+          # through the Service from inside the cluster.
+          helm test "$HELM_RELEASE" --namespace "$K8S_NAMESPACE" --timeout 3m --logs
+      # Moves the floating latest-prod tag only now that this exact digest has been deployed and
+      # verified here, so the tag always means "what runs in prod" (or ran last).
+      - name: Tag image as latest-prod
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --tag "${IMAGE_REPO}:latest-prod" "${IMAGE_REPO}@${IMAGE_DIGEST}"
+      - name: Diagnostics on failure
+        if: ${{ failure() }}
+        continue-on-error: true
+        run: |
+          helm history "$HELM_RELEASE" --namespace "$K8S_NAMESPACE" || true
+          kubectl --namespace "$K8S_NAMESPACE" get pods,events --sort-by=.lastTimestamp || true
+          kubectl --namespace "$K8S_NAMESPACE" describe deployment "$HELM_RELEASE" || true
+      # Audit record: who deployed which digest of which chart to which environment, and whether
+      # it succeeded (a failed --atomic upgrade has already been rolled back at this point).
+      - name: Record deployment audit
+        if: ${{ always() }}
+        env:
+          JOB_STATUS: ${{ job.status }}
+          CHART_VERSION: ${{ steps.helm.outputs.chart_version }}
+          HELM_REVISION: ${{ steps.helm.outputs.helm_revision }}
+          TRIGGER: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          chart="delivery-onboarding-agent ${CHART_VERSION:-unknown}"
+          line="$(jq -cn \
+            --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg environment "$ENVIRONMENT" \
+            --arg status "$JOB_STATUS" \
+            --arg image "${IMAGE_REPO}@${IMAGE_DIGEST}" \
+            --arg tag "$IMAGE_TAG" \
+            --arg chart "$chart" \
+            --arg revision "${HELM_REVISION:-unknown}" \
+            --arg actor "$GITHUB_ACTOR" \
+            --arg trigger "$TRIGGER" \
+            --arg run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            '{event: "deploy", ts: $ts, environment: $environment, status: $status, image: $image, tag: $tag, chart: $chart, helm_revision: $revision, actor: $actor, trigger: $trigger, run: $run}')"
+          echo "audit ${line}"
+          {
+            echo "### Deployment audit: ${ENVIRONMENT} (${JOB_STATUS})"
+            echo
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Environment | ${ENVIRONMENT} |"
+            echo "| Status | ${JOB_STATUS} |"
+            echo "| Image digest | \`${IMAGE_DIGEST}\` |"
+            echo "| Image | \`${IMAGE_REPO}:${IMAGE_TAG}\` |"
+            echo "| Chart | ${chart} (helm revision ${HELM_REVISION:-unknown}) |"
+            echo "| Actor | ${GITHUB_ACTOR} (${TRIGGER}) |"
+            echo "| Commit | ${GITHUB_SHA} |"
+            echo
+            echo '```json'
+            echo "$line"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

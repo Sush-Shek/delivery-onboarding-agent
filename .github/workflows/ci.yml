@@ -1,0 +1,499 @@
+# Continuous integration: every quality gate of the build contract (docs/CONTRACT.md) runs as its
+# own job so that a failure points at one gate. The `ci-success` job aggregates them and is the
+# single required status check for branch protection. See docs/PIPELINE.md for the gate catalogue.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+  # Reused by release.yml so that a version tag can only ship what passed every gate.
+  workflow_call:
+
+# One run per PR / ref. Runs on main are never cancelled so that every merged commit gets a
+# complete, attributable result; superseded PR runs are cancelled to save minutes.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Least privilege by default; jobs that upload SARIF raise security-events to write themselves.
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"
+  IMAGE_NAME: delivery-onboarding-agent
+  CI_IMAGE: delivery-onboarding-agent:ci
+  HELM_VERSION: v3.22.2
+  TERRAFORM_VERSION: 1.13.5
+  # Fail instead of silently re-locking when pyproject.toml and uv.lock disagree.
+  UV_LOCKED: "1"
+  # Code scanning uploads need a write-capable token. Fork PRs and Dependabot PRs only get a
+  # read-only token, so uploads are skipped there; the gates themselves still run and still fail.
+  UPLOAD_SARIF: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      # --locked fails the job if uv.lock is missing or stale, which is what we want to surface.
+      - run: uv sync --locked --all-extras --dev
+      - name: ruff check
+        run: uv run ruff check . --output-format=github
+      - name: ruff format --check
+        run: uv run ruff format --check .
+
+  typecheck:
+    name: Type check (mypy strict)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --all-extras --dev
+      - run: uv run mypy
+
+  test:
+    name: Test (pytest, coverage >= 85%)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --all-extras --dev
+      # Coverage options and the 85 percent floor come from [tool.pytest.ini_options] addopts.
+      - name: pytest
+        run: uv run pytest --junitxml=junit.xml
+      - name: Coverage summary
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          {
+            echo "### Coverage"
+            echo
+            uv run coverage report --format=markdown --skip-empty
+          } >> "$GITHUB_STEP_SUMMARY"
+      # Publishes the JUnit results as a table in the job summary (needs no extra token scopes, so
+      # it also works for fork PRs).
+      - name: Publish JUnit results
+        if: ${{ !cancelled() }}
+        uses: test-summary/action@v2
+        with:
+          paths: junit.xml
+      - name: Upload coverage.xml and junit.xml
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v5
+        with:
+          name: test-reports
+          path: |
+            coverage.xml
+            junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+  security-sast:
+    name: SAST (bandit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --all-extras --dev
+      # The gate: bandit exits non-zero on any finding (config in [tool.bandit]).
+      - name: bandit (JSON report, gating)
+        run: uv run bandit -c pyproject.toml -r src -f json -o bandit.json
+      # SARIF needs the "sarif" extra, which is not part of the locked dev group; it is layered on
+      # top for this one command only and does not change the environment under test.
+      - name: bandit (SARIF report)
+        if: ${{ !cancelled() }}
+        run: uv run --with "bandit[sarif]" bandit -c pyproject.toml -r src -f sarif -o bandit.sarif --exit-zero
+      - name: Upload bandit reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v5
+        with:
+          name: bandit-reports
+          path: |
+            bandit.json
+            bandit.sarif
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload SARIF to code scanning
+        if: ${{ !cancelled() && env.UPLOAD_SARIF == 'true' && hashFiles('bandit.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: bandit.sarif
+          category: bandit
+
+  dependency-audit:
+    name: Dependency audit (pip-audit, Trivy fs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --all-extras --dev
+      # A uv virtualenv has no pip, so `uv run pip-audit` alone cannot enumerate it. Auditing the
+      # exact pinned set exported from uv.lock is equivalent and also covers extras and dev tools.
+      - name: Export locked requirements
+        run: uv export --locked --all-extras --no-emit-project --format requirements-txt --output-file requirements-audit.txt
+      - name: pip-audit
+        run: uv run pip-audit --requirement requirements-audit.txt --disable-pip --no-deps --strict --progress-spinner off
+      # Pinned by commit SHA (v0.36.0): this action publishes no moving major tag, and a scanner
+      # that runs with repository access is a prime supply-chain target.
+      - name: Trivy filesystem scan (SARIF)
+        if: ${{ !cancelled() }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: sarif
+          output: trivy-fs.sarif
+          limit-severities-for-sarif: true
+          exit-code: "0"
+        env:
+          # Avoid ghcr.io anonymous pull rate limits for the vulnerability database.
+          TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2
+      - name: Upload Trivy fs SARIF
+        if: ${{ !cancelled() && env.UPLOAD_SARIF == 'true' && hashFiles('trivy-fs.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+      - name: Trivy filesystem scan (gate)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: table
+          exit-code: "1"
+        env:
+          TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2
+
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # The action lists the commits of a pull request through the API.
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # Full history: a secret removed in a later commit is still a leaked secret.
+          fetch-depth: 0
+          persist-credentials: false
+      # Free for personal accounts. An organisation account needs a GITLEAKS_LICENSE secret.
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+          GITLEAKS_ENABLE_COMMENTS: "false"
+
+  clean-code:
+    name: Clean code (radon, vulture, interrogate)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --all-extras --dev
+      - name: clean_code_check.py
+        run: uv run python scripts/clean_code_check.py --output clean-code-report.json
+      - name: Upload clean-code report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v5
+        with:
+          name: clean-code-report
+          path: clean-code-report.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  hadolint:
+    name: Dockerfile lint (hadolint)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: hadolint (gate)
+        uses: hadolint/hadolint-action@v3.3.0
+        with:
+          dockerfile: Dockerfile
+          config: .hadolint.yaml
+      - name: hadolint (SARIF)
+        if: ${{ !cancelled() }}
+        uses: hadolint/hadolint-action@v3.3.0
+        with:
+          dockerfile: Dockerfile
+          config: .hadolint.yaml
+          format: sarif
+          output-file: hadolint.sarif
+          no-fail: true
+      - name: Upload SARIF to code scanning
+        if: ${{ !cancelled() && env.UPLOAD_SARIF == 'true' && hashFiles('hadolint.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: hadolint.sarif
+          category: hadolint
+
+  container:
+    name: Container (build, Trivy, smoke, SBOM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      # Never pushes: CI only proves that the image builds, is clean and starts. Publishing is the
+      # job of cd.yml / release.yml after merge.
+      - name: Build image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          load: true
+          # Attestations cannot be loaded into the local docker store; CD attaches them on push.
+          provenance: false
+          tags: ${{ env.CI_IMAGE }}
+          build-args: |
+            REVISION=${{ github.sha }}
+            SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha
+          # Read-only tokens (fork and Dependabot PRs) cannot write the cache.
+          cache-to: ${{ env.UPLOAD_SARIF == 'true' && 'type=gha,mode=max' || '' }}
+      - name: Trivy image scan (SARIF)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.CI_IMAGE }}
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: sarif
+          output: trivy-image.sarif
+          limit-severities-for-sarif: true
+          exit-code: "0"
+        env:
+          TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2
+      - name: Upload Trivy image SARIF
+        if: ${{ !cancelled() && env.UPLOAD_SARIF == 'true' && hashFiles('trivy-image.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+      - name: Trivy image scan (gate)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.CI_IMAGE }}
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: table
+          exit-code: "1"
+        env:
+          TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2
+      # Starts the image the way the Helm chart runs it (read-only root, writable /tmp, no
+      # capabilities) and checks the contract: uid 10001, /healthz and /readyz on port 8080.
+      - name: Container smoke test
+        run: |
+          set -euo pipefail
+          cid="$(docker run --detach --publish 8080:8080 \
+            --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+            --env AGENT_OFFLINE=true --env APP_ENV=test --env AUDIT_LOG_PATH=/tmp/audit.jsonl \
+            "$CI_IMAGE")"
+          trap 'docker logs "$cid" || true; docker rm --force "$cid" > /dev/null' EXIT
+          user="$(docker inspect --format '{{.Config.User}}' "$cid")"
+          case "$user" in
+            10001*) echo "runs as ${user}" ;;
+            *) echo "::error::image must run as uid 10001, found '${user}'"; exit 1 ;;
+          esac
+          for path in /healthz /readyz; do
+            echo "GET ${path}"
+            curl --fail --silent --show-error --retry 20 --retry-delay 2 --retry-connrefused \
+              --max-time 5 "http://127.0.0.1:8080${path}"
+            echo
+          done
+      - name: SBOM of the image (CycloneDX)
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.CI_IMAGE }}
+          format: cyclonedx-json
+          output-file: sbom-image.cdx.json
+          artifact-name: sbom-image-cyclonedx
+          upload-artifact-retention: 30
+
+  iac:
+    name: IaC (terraform, helm, Checkov)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          # The wrapper rewrites stdout/exit codes of terraform and breaks plain shell usage.
+          terraform_wrapper: false
+      - name: terraform fmt -check
+        working-directory: infra/terraform
+        run: terraform fmt -check -recursive -diff
+      # -backend=false: validation must not need (or touch) remote state or Azure credentials.
+      - name: terraform init and validate
+        working-directory: infra/terraform
+        run: |
+          set -euo pipefail
+          terraform init -backend=false -input=false
+          terraform validate
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+      # Lint the chart once per environment values file. --strict turns warnings into failures.
+      - name: helm lint (every values file)
+        run: |
+          set -euo pipefail
+          chart=deploy/helm/delivery-onboarding-agent
+          shopt -s nullglob
+          files=("$chart"/values-*.yaml)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::no values-<env>.yaml files found under ${chart}"
+            exit 1
+          fi
+          for values in "${files[@]}"; do
+            echo "::group::helm lint ${values}"
+            helm lint "$chart" --strict --values "$values"
+            echo "::endgroup::"
+          done
+      # One scan for both frameworks; paths and justified skips live in .checkov.yaml.
+      - name: Checkov (Terraform + Helm)
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: .
+          framework: terraform,helm
+          config_file: .checkov.yaml
+          output_format: cli,sarif
+          output_file_path: console,checkov.sarif
+          quiet: true
+      - name: Upload SARIF to code scanning
+        if: ${{ !cancelled() && env.UPLOAD_SARIF == 'true' && hashFiles('checkov.sarif/**', 'checkov.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          # Checkov writes either a file or a directory at this path; upload-sarif accepts both.
+          sarif_file: checkov.sarif
+          category: checkov
+
+  sbom:
+    name: SBOM (CycloneDX, source)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      # Catalogues the dependencies pinned in uv.lock. The image SBOM is produced by the
+      # `container` job; release.yml attaches both to the GitHub release.
+      - uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: sbom-source.cdx.json
+          artifact-name: sbom-source-cyclonedx
+          upload-artifact-retention: 30
+
+  ci-success:
+    name: CI success
+    # Single required status check: stays red if any gate failed, was cancelled or was skipped.
+    if: ${{ always() }}
+    needs:
+      - lint
+      - typecheck
+      - test
+      - security-sast
+      - dependency-audit
+      - secret-scan
+      - clean-code
+      - hadolint
+      - container
+      - iac
+      - sbom
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every gate to have succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if echo "$NEEDS" | jq -e '[.[] | select(.result != "success")] | length > 0' > /dev/null; then
+            echo "::error::at least one required job did not succeed"
+            exit 1
+          fi

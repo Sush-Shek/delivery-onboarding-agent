@@ -1,0 +1,33 @@
+# Gitleaks configuration, used by CI (gitleaks-action), pre-commit and `gitleaks detect`.
+# It extends the maintained default ruleset; the entries below only add rules or document
+# false positives. Never allowlist a real credential: rotate it instead.
+title = "delivery-onboarding-agent gitleaks configuration"
+
+[extend]
+useDefault = true
+
+# The product talks to the Anthropic API, so a leaked key is the most likely incident. The default
+# ruleset covers the current key format; this rule is a safety net that survives ruleset changes.
+[[rules]]
+id = "doa-anthropic-api-key"
+description = "Anthropic API key"
+regex = '''sk-ant-(?:api|admin)\d{2}-[A-Za-z0-9_\-]{80,}'''
+keywords = ["sk-ant-"]
+
+[allowlist]
+description = "Documented non-secrets"
+paths = [
+  # Package hashes (sha256) look like high-entropy secrets.
+  '''(^|/)uv\.lock$''',
+  '''(^|/)\.terraform\.lock\.hcl$''',
+  # Placeholders only: every value is empty or a documented example by contract.
+  '''(^|/)\.env\.example$''',
+  # Example backend settings without credentials (state access uses Entra ID).
+  '''(^|/)backend\.hcl\.example$''',
+]
+regexes = [
+  # Obvious test fixtures: keys built from the words test/fake/dummy/example, or from one repeated
+  # placeholder character. Real tokens never look like this.
+  '''sk-ant-(?:api\d{2}-)?(?:test|fake|dummy|example)[A-Za-z0-9_\-]*''',
+  '''(?:ghp|gho|ghs|ghu)_[0xX]{36}''',
+]

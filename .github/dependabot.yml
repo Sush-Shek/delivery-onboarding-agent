@@ -1,0 +1,68 @@
+# Weekly dependency updates for every ecosystem the repository uses. Minor and patch updates are
+# grouped to keep the number of pull requests low; major updates arrive one by one so that they can
+# be reviewed on their own. Every update goes through the full CI before it can merge.
+version: 2
+
+updates:
+  # Python dependencies, resolved from pyproject.toml and pinned in uv.lock.
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    labels: [dependencies, python]
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      python-minor-and-patch:
+        update-types: [minor, patch]
+
+  # Actions used by .github/workflows/*.yml.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    labels: [dependencies, github-actions]
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      actions-minor-and-patch:
+        update-types: [minor, patch]
+
+  # Base images in the Dockerfile.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    labels: [dependencies, docker]
+    commit-message:
+      prefix: "chore(docker)"
+
+  # Provider and module versions of the root module and of the local modules.
+  - package-ecosystem: terraform
+    directories:
+      - /infra/terraform
+      - /infra/terraform/modules/*
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    labels: [dependencies, terraform]
+    commit-message:
+      prefix: "chore(infra)"
+    groups:
+      terraform-minor-and-patch:
+        update-types: [minor, patch]

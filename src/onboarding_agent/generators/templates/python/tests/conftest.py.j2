@@ -1,0 +1,13 @@
+"""Shared fixtures."""
+
+from __future__ import annotations
+
+import pytest
+
+from << pkg >>.config import Settings
+
+
+@pytest.fixture
+def settings() -> Settings:
+    """Settings for tests; never reads a .env file."""
+    return Settings(_env_file=None, app_env="test")  # type: ignore[call-arg]

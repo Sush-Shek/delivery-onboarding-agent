@@ -1,0 +1,34 @@
+Delivery onboarding agent {{ include "doa.imageTag" . }} deployed to namespace "{{ include "doa.namespace" . }}" ({{ .Values.config.appEnv }}).
+
+1. Check the rollout:
+     kubectl -n {{ include "doa.namespace" . }} rollout status deployment/{{ include "doa.fullname" . }}
+     kubectl -n {{ include "doa.namespace" . }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+
+2. Smoke test from inside the cluster:
+     helm test {{ .Release.Name }} -n {{ include "doa.namespace" . }}
+
+3. Reach the application:
+{{- if .Values.ingress.enabled }}
+     {{ if .Values.ingress.tls.enabled }}https{{ else }}http{{ end }}://{{ .Values.ingress.host }}/        (UI)
+     {{ if .Values.ingress.tls.enabled }}https{{ else }}http{{ end }}://{{ .Values.ingress.host }}/api/v1     (API)
+     DNS: point {{ .Values.ingress.host }} at the ingress-nginx public IP (terraform output ingress_public_ip).
+{{- if .Values.ingress.tls.enabled }}
+     Certificate: kubectl -n {{ include "doa.namespace" . }} get certificate {{ default (printf "%s-tls" (include "doa.fullname" .)) .Values.ingress.tls.secretName }}
+{{- end }}
+{{- else }}
+     kubectl -n {{ include "doa.namespace" . }} port-forward svc/{{ include "doa.fullname" . }} 8080:{{ .Values.service.port }}
+     then open http://127.0.0.1:8080/
+{{- end }}
+
+4. Secrets come from Key Vault "{{ .Values.azure.keyVaultName }}" via the Secrets Store CSI driver.
+   If pods are stuck in ContainerCreating / CreateContainerConfigError, inspect:
+     kubectl -n {{ include "doa.namespace" . }} describe pod -l app.kubernetes.io/instance={{ .Release.Name }}
+   Rotated secrets are re-synced by the driver but environment variables only change on restart:
+     kubectl -n {{ include "doa.namespace" . }} rollout restart deployment/{{ include "doa.fullname" . }}
+{{- if eq .Values.otel.mode "sidecar" }}
+
+5. Telemetry: OTLP/HTTP -> sidecar collector -> Application Insights (connection string from Key Vault secret "{{ .Values.secrets.keyVaultSecretNames.appInsightsConnectionString }}").
+{{- else if eq .Values.otel.mode "external" }}
+
+5. Telemetry: OTLP/HTTP -> {{ .Values.otel.endpoint }}
+{{- end }}

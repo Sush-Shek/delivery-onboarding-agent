@@ -1,0 +1,95 @@
+# Local quality gates, the same checks CI runs (docs/PIPELINE.md lists the mapping).
+#   uv run pre-commit install --install-hooks      # once per clone
+#   uv run pre-commit run --all-files               # on demand
+# Python tools run through `uv run` so that the version in uv.lock is used, exactly as in CI;
+# a different ruff or mypy version in a hook would format and report differently from the pipeline.
+# CI repeats every check, so skipping hooks locally (--no-verify) only delays the failure.
+minimum_pre_commit_version: "3.8.0"
+
+default_stages: [pre-commit]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-yaml
+        args: [--allow-multiple-documents]
+        # Helm templates contain Go template syntax and are not valid YAML before rendering.
+        exclude: ^deploy/helm/.+/templates/
+      - id: check-toml
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+        args: [--markdown-linebreak-ext=md]
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: [--maxkb=500]
+      - id: detect-private-key
+
+  # Secret scan of the staged changes, with the repository configuration. The hook builds gitleaks
+  # with Go, which pre-commit downloads on first use.
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+        args: [--config=.gitleaks.toml]
+
+  # Runs hadolint from its container image (needs Docker). Swap for `id: hadolint` if you have
+  # the hadolint binary installed and no Docker daemon. The configuration is .hadolint.yaml.
+  - repo: https://github.com/hadolint/hadolint
+    rev: v2.14.0
+    hooks:
+      - id: hadolint-docker
+
+  # Needs the terraform binary on PATH. With OpenTofu use: export PCT_TFPATH=tofu
+  - repo: https://github.com/antonbabenko/pre-commit-terraform
+    rev: v1.110.0
+    hooks:
+      - id: terraform_fmt
+
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: uv run ruff check --fix --exit-non-zero-on-fix
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
+
+      - id: ruff-format
+        name: ruff format
+        entry: uv run ruff format
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
+
+      # mypy needs the whole package to resolve imports, so it ignores the file list.
+      - id: mypy
+        name: mypy (strict)
+        entry: uv run mypy
+        language: system
+        pass_filenames: false
+        files: ^(src/.*\.py|pyproject\.toml)$
+
+      - id: bandit
+        name: bandit
+        entry: uv run bandit -c pyproject.toml -r src -q
+        language: system
+        pass_filenames: false
+        files: ^src/.*\.py$
+
+      - id: clean-code
+        name: clean code (radon, vulture, interrogate)
+        entry: uv run python scripts/clean_code_check.py
+        language: system
+        pass_filenames: false
+        files: ^(src/.*\.py|scripts/clean_code_check\.py)$
+
+      # Same loop as the iac job of CI: lint the chart once per environment values file.
+      - id: helm-lint
+        name: helm lint (every values file)
+        entry: >-
+          bash -c 'set -euo pipefail; chart=deploy/helm/delivery-onboarding-agent;
+          for values in "$chart"/values-*.yaml; do helm lint "$chart" --strict --values "$values"; done'
+        language: system
+        pass_filenames: false
+        files: ^deploy/helm/

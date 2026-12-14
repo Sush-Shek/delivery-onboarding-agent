@@ -1,0 +1,19 @@
+"""Versioned API routes. Every request and response is a validated schema."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, HTTPException, status
+
+from << pkg >>.api.schemas import EchoRequest, EchoResponse
+
+router = APIRouter(tags=["<< name >>"])
+
+
+@router.post("/echo", response_model=EchoResponse, status_code=status.HTTP_200_OK)
+async def echo(request: EchoRequest) -> EchoResponse:
+    """Return the validated message; replace with the service's first real operation."""
+    if request.message.lower() == "fail":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="message rejected"
+        )
+    return EchoResponse(message=request.message, length=len(request.message))

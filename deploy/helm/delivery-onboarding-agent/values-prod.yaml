@@ -1,0 +1,34 @@
+# Production: 2+ replicas across zones, strict disruption budget, pinned release tag.
+config:
+  appEnv: prod
+  logLevel: INFO
+
+image:
+  # Prod never follows a moving tag. CD overrides this with the immutable git SHA or release
+  # tag of the artifact that was promoted through dev and test; never "latest" (CKV_K8S_14).
+  tag: "0.1.0"
+
+replicaCount: 2
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 384Mi
+  limits:
+    cpu: "1"
+    memory: 768Mi
+
+ingress:
+  host: onboarding.example.com
+  tls:
+    clusterIssuer: letsencrypt-prod

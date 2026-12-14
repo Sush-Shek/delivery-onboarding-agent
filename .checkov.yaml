@@ -1,0 +1,28 @@
+# Checkov configuration, used by CI (checkov-action) and by `checkov --config-file .checkov.yaml`.
+# CI runs: checkov --directory . --framework terraform helm --config-file .checkov.yaml
+#
+# Policy: findings fail the build (soft-fail: false). Do not add checks to a global skip list.
+# Suppress a single finding where it occurs, with a reason and a ticket id:
+#   Terraform: a `#checkov:skip=CKV_AZURE_123: <reason> (ABC-123)` comment inside the resource.
+#   Helm:      a `checkov.io/skipN: "CKV_K8S_NN=<reason>"` annotation on the workload.
+soft-fail: false
+quiet: true
+compact: true
+
+# Evaluate Terraform variables and locals so that conditional resources are scanned.
+evaluate-variables: true
+# Do not download external modules or call the Prisma Cloud platform: the scan must be offline
+# and deterministic.
+download-external-modules: false
+skip-download: true
+
+# Only infrastructure code is scanned; application code, docs and local tool state are not.
+skip-path:
+  - '(^|/)\.git(/|$)'
+  - '(^|/)\.github(/|$)'
+  - '(^|/)\.venv(/|$)'
+  - '(^|/)\.terraform(/|$)'
+  - '(^|/)src(/|$)'
+  - '(^|/)tests(/|$)'
+  - '(^|/)docs(/|$)'
+  - '(^|/)scripts(/|$)'

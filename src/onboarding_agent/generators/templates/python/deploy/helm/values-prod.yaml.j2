@@ -1,0 +1,14 @@
+replicaCount: 3
+env:
+  APP_ENV: prod
+  LOG_LEVEL: INFO
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 10
+resources:
+  requests: { cpu: 250m, memory: 256Mi }
+  limits: { cpu: "1", memory: 1Gi }
+<% if kind == "service" %>ingress:
+  enabled: true
+<% endif %>

@@ -1,0 +1,20 @@
+"""Worker loop tests."""
+
+from __future__ import annotations
+
+from << pkg >>.worker import Worker
+
+
+def test_runs_bounded_iterations() -> None:
+    worker = Worker(interval_seconds=0)
+    worker.run(max_iterations=3)
+
+
+def test_survives_failures(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    worker = Worker(interval_seconds=0)
+
+    def boom() -> int:
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(worker, "process_once", boom)
+    worker.run(max_iterations=2)

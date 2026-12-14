@@ -1,0 +1,64 @@
+"""Graceful worker loop with backoff and a health file for the liveness probe."""
+
+from __future__ import annotations
+
+import signal
+import time
+from pathlib import Path
+from types import FrameType
+
+from << pkg >>.config import get_settings
+from << pkg >>.logging_config import configure_logging, get_logger
+from << pkg >>.telemetry import configure_telemetry
+
+_log = get_logger(__name__)
+HEALTH_FILE = Path("/tmp/healthy")  # noqa: S108 - container-local, read-only root FS
+
+
+class Worker:
+    """Polls for work until asked to stop."""
+
+    def __init__(self, interval_seconds: float = 5.0) -> None:
+        """Create a worker polling every ``interval_seconds``."""
+        self._interval = interval_seconds
+        self._running = False
+
+    def stop(self, *_: int | FrameType | None) -> None:
+        """Signal handler: finish the current item and exit."""
+        self._running = False
+
+    def process_once(self) -> int:
+        """Process one batch; replace with the real unit of work. Returns items handled."""
+        return 0
+
+    def run(self, max_iterations: int | None = None) -> None:
+        """Run until stopped or ``max_iterations`` reached."""
+        self._running = True
+        iterations = 0
+        backoff = self._interval
+        while self._running and (max_iterations is None or iterations < max_iterations):
+            iterations += 1
+            try:
+                handled = self.process_once()
+                backoff = self._interval
+                HEALTH_FILE.touch()
+                _log.info("worker.tick", handled=handled)
+            except Exception:  # noqa: BLE001 - keep the loop alive, report, back off
+                _log.exception("worker.iteration_failed")
+                backoff = min(backoff * 2, 300.0)
+            time.sleep(backoff if max_iterations is None else 0)
+
+
+def main() -> None:
+    """Entry point."""
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    configure_telemetry(settings)
+    worker = Worker()
+    signal.signal(signal.SIGTERM, worker.stop)
+    signal.signal(signal.SIGINT, worker.stop)
+    worker.run()
+
+
+if __name__ == "__main__":
+    main()

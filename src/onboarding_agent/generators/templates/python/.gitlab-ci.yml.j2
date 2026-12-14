@@ -1,0 +1,36 @@
+# GitLab mirror of the GitHub Actions pipeline. Stages map one to one.
+stages: [quality, security, build, deploy]
+image: ghcr.io/astral-sh/uv:python<< python_version >>-bookworm-slim
+quality:
+  stage: quality
+  script:
+    - uv sync --all-extras --dev
+    - uv run ruff check . && uv run ruff format --check .
+    - uv run mypy
+    - uv run pytest
+    - uv run python scripts/clean_code_check.py
+  artifacts: { reports: { coverage_report: { coverage_format: cobertura, path: coverage.xml } } }
+security:
+  stage: security
+  script:
+    - uv sync --all-extras --dev
+    - uv run bandit -c pyproject.toml -r src
+    - uv run pip-audit
+include:
+  - template: Security/Secret-Detection.gitlab-ci.yml
+<% if kind in ("service", "worker") %>  - template: Security/Container-Scanning.gitlab-ci.yml
+build:
+  stage: build
+  image: docker:27
+  services: [docker:27-dind]
+  script:
+    - docker build -t $CI_REGISTRY_IMAGE:$CI_COMMIT_SHA .
+    - docker push $CI_REGISTRY_IMAGE:$CI_COMMIT_SHA
+deploy:
+  stage: deploy
+  image: alpine/helm:3
+  script:
+    - helm upgrade --install << name >> deploy/helm -n << name >> --create-namespace -f deploy/helm/values-$DEPLOY_ENV.yaml --set image.tag=$CI_COMMIT_SHA --atomic --wait
+  parallel: { matrix: [{ DEPLOY_ENV: [dev, test, prod] }] }
+  rules: [{ if: $CI_COMMIT_BRANCH == "main" }]
+<% endif %>

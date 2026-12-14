@@ -1,0 +1,313 @@
+# Infrastructure pipeline for infra/terraform.
+#   * Pull request / push to main touching infra/**: terraform fmt, validate, and a plan for every
+#     environment, posted as a pull request comment and as a job summary.
+#   * workflow_dispatch: plan or apply ONE environment. Apply is only possible from main and goes
+#     through the GitHub environment of the same name (required reviewers on prod).
+# Authentication is Azure OIDC (ARM_USE_OIDC); state is read and written with Entra ID, never with
+# storage keys. See docs/PIPELINE.md for the variables and the one-time bootstrap.
+name: Infrastructure
+
+on:
+  pull_request:
+    paths:
+      - "infra/**"
+      - ".github/workflows/infra.yml"
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - ".github/workflows/infra.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment (Terraform workspace) to run against
+        type: choice
+        options: [dev, test, prod]
+        default: dev
+      mode:
+        description: plan only, or plan and apply the saved plan
+        type: choice
+        options: [plan, apply]
+        default: plan
+
+concurrency:
+  group: infra-${{ github.event.pull_request.number || github.ref }}-${{ inputs.environment || 'all' }}
+  # Never cancel a run that may be applying changes; superseded PR plans are safe to cancel.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  TERRAFORM_VERSION: 1.13.5
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "0"
+
+jobs:
+  validate:
+    name: Validate (fmt, validate)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          # The wrapper rewrites terraform's stdout and exit codes, which breaks the plan handling below.
+          terraform_wrapper: false
+      - name: terraform fmt -check
+        run: terraform fmt -check -recursive -diff
+      # -backend=false: validation needs neither state nor Azure credentials.
+      - name: terraform init -backend=false
+        run: terraform init -backend=false -input=false
+      - name: terraform validate
+        run: terraform validate
+
+  plan:
+    name: Plan (${{ matrix.environment }})
+    needs: validate
+    # Same-repository PRs and pushes only. Fork PRs and Dependabot PRs get no OIDC token and no
+    # secrets, so a plan is impossible there; fmt and validate above still gate them.
+    if: ${{ github.event_name != 'workflow_dispatch' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [dev, test, prod]
+    permissions:
+      contents: read
+      # OIDC token for Azure; pull-requests: write is only used to post the plan comment.
+      id-token: write
+      pull-requests: write
+    defaults:
+      run:
+        working-directory: infra/terraform
+    env:
+      ENVIRONMENT: ${{ matrix.environment }}
+      ARM_USE_OIDC: "true"
+      # State access through Entra ID (the backend sets use_azuread_auth); no storage keys.
+      ARM_USE_AZUREAD: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_STATE_RG: ${{ vars.TF_STATE_RG }}
+      TF_STATE_SA: ${{ vars.TF_STATE_SA }}
+      TF_STATE_CONTAINER: ${{ vars.TF_STATE_CONTAINER }}
+      TF_STATE_KEY: ${{ vars.TF_STATE_KEY || 'delivery-onboarding-agent.tfstate' }}
+      # Object id of the CD identity (printed by scripts/bootstrap_azure_oidc.sh); Terraform grants it
+      # AcrPush and the AKS roles. Environment variables rank below -var-file, which does not set it.
+      TF_VAR_deploy_principal_object_ids: ${{ vars.DEPLOY_PRINCIPAL_OBJECT_ID && format('["{0}"]', vars.DEPLOY_PRINCIPAL_OBJECT_ID) || '[]' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - name: terraform init (remote state) and select workspace
+        run: |
+          set -euo pipefail
+          for name in TF_STATE_RG TF_STATE_SA TF_STATE_CONTAINER ARM_CLIENT_ID ARM_TENANT_ID ARM_SUBSCRIPTION_ID; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::${name} is not set (see docs/PIPELINE.md, required settings)"
+              exit 1
+            fi
+          done
+          terraform init -input=false \
+            -backend-config="resource_group_name=${TF_STATE_RG}" \
+            -backend-config="storage_account_name=${TF_STATE_SA}" \
+            -backend-config="container_name=${TF_STATE_CONTAINER}" \
+            -backend-config="key=${TF_STATE_KEY}" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="use_oidc=true"
+          # One workspace per environment; main.tf refuses to run when workspace and tfvars differ.
+          terraform workspace select -or-create "$ENVIRONMENT"
+      # -lock=false: this plan is informational and must not block a real apply that holds the lock.
+      # -detailed-exitcode: 0 = no changes, 2 = changes, anything else = error.
+      - name: terraform plan
+        id: plan
+        run: |
+          set -uo pipefail
+          terraform plan -input=false -no-color -lock=false -detailed-exitcode \
+            -var-file="env/${ENVIRONMENT}.tfvars" \
+            -var "github_repository=${GITHUB_REPOSITORY}" \
+            -out=tfplan 2>&1 | tee plan.log
+          status="${PIPESTATUS[0]}"
+          case "$status" in
+            0) echo "changes=false" >> "$GITHUB_OUTPUT" ;;
+            2) echo "changes=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::terraform plan failed (exit ${status})"; exit "$status" ;;
+          esac
+          terraform show -no-color tfplan > plan.txt
+      - name: Plan to job summary
+        if: ${{ !cancelled() && steps.plan.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          headline="$(grep -E '^(Plan:|No changes)' plan.txt | head -n 1 || true)"
+          {
+            echo "### Terraform plan: ${ENVIRONMENT}"
+            echo
+            echo "${headline:-see plan below}"
+            echo
+            echo "<details><summary>Plan</summary>"
+            echo
+            echo '```terraform'
+            head -c 60000 plan.txt
+            echo
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+      # One sticky comment per environment, updated on every push to the PR.
+      - name: Plan to pull request comment
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.plan.outcome == 'success' }}
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const fs = require('fs');
+            const environment = process.env.ENVIRONMENT;
+            const marker = `<!-- terraform-plan-${environment} -->`;
+            let plan = fs.readFileSync('infra/terraform/plan.txt', 'utf8');
+            const limit = 60000;
+            if (plan.length > limit) {
+              plan = plan.slice(0, limit) + '\n... truncated, see the job summary of the run';
+            }
+            const body = [
+              marker,
+              `### Terraform plan: \`${environment}\``,
+              '',
+              '<details><summary>Show plan</summary>',
+              '',
+              '```terraform',
+              plan,
+              '```',
+              '</details>',
+            ].join('\n');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+  apply:
+    name: ${{ inputs.mode }} (${{ inputs.environment }})
+    needs: validate
+    # Manual only, and only from main: the plan that is applied is the one made from reviewed code.
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Same-named GitHub environment: required reviewers (prod) and deployment branch rules apply
+    # before this job starts, and the OIDC subject is repo:<owner>/<repo>:environment:<name>.
+    environment:
+      name: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: infra/terraform
+    env:
+      ENVIRONMENT: ${{ inputs.environment }}
+      MODE: ${{ inputs.mode }}
+      ARM_USE_OIDC: "true"
+      ARM_USE_AZUREAD: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_STATE_RG: ${{ vars.TF_STATE_RG }}
+      TF_STATE_SA: ${{ vars.TF_STATE_SA }}
+      TF_STATE_CONTAINER: ${{ vars.TF_STATE_CONTAINER }}
+      TF_STATE_KEY: ${{ vars.TF_STATE_KEY || 'delivery-onboarding-agent.tfstate' }}
+      TF_VAR_deploy_principal_object_ids: ${{ vars.DEPLOY_PRINCIPAL_OBJECT_ID && format('["{0}"]', vars.DEPLOY_PRINCIPAL_OBJECT_ID) || '[]' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - name: terraform init (remote state) and select workspace
+        run: |
+          set -euo pipefail
+          for name in TF_STATE_RG TF_STATE_SA TF_STATE_CONTAINER ARM_CLIENT_ID ARM_TENANT_ID ARM_SUBSCRIPTION_ID; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::${name} is not set (see docs/PIPELINE.md, required settings)"
+              exit 1
+            fi
+          done
+          terraform init -input=false \
+            -backend-config="resource_group_name=${TF_STATE_RG}" \
+            -backend-config="storage_account_name=${TF_STATE_SA}" \
+            -backend-config="container_name=${TF_STATE_CONTAINER}" \
+            -backend-config="key=${TF_STATE_KEY}" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="use_oidc=true"
+          terraform workspace select -or-create "$ENVIRONMENT"
+      # The saved plan is applied as-is, so what is applied is exactly what the log shows. The plan
+      # file never leaves the runner: it can contain secret values, and artifacts of a public
+      # repository are readable by anyone.
+      - name: terraform plan
+        id: plan
+        run: |
+          set -uo pipefail
+          terraform plan -input=false -no-color -detailed-exitcode \
+            -var-file="env/${ENVIRONMENT}.tfvars" \
+            -var "github_repository=${GITHUB_REPOSITORY}" \
+            -out=tfplan 2>&1 | tee plan.log
+          status="${PIPESTATUS[0]}"
+          case "$status" in
+            0) echo "changes=false" >> "$GITHUB_OUTPUT" ;;
+            2) echo "changes=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::terraform plan failed (exit ${status})"; exit "$status" ;;
+          esac
+          terraform show -no-color tfplan > plan.txt
+          headline="$(grep -E '^(Plan:|No changes)' plan.txt | head -n 1 || true)"
+          {
+            echo "### Terraform ${MODE}: ${ENVIRONMENT}"
+            echo
+            echo "${headline:-see plan below}"
+            echo
+            echo "<details><summary>Plan</summary>"
+            echo
+            echo '```terraform'
+            head -c 60000 plan.txt
+            echo
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: terraform apply (saved plan)
+        id: apply
+        if: ${{ inputs.mode == 'apply' && steps.plan.outputs.changes == 'true' }}
+        run: terraform apply -input=false -no-color tfplan
+      # The Helm chart expects these values from the environment's Terraform outputs. Only
+      # non-sensitive outputs are listed; set them as variables of the GitHub environment.
+      - name: Outputs needed by cd.yml
+        if: ${{ inputs.mode == 'apply' && !cancelled() && steps.plan.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          outputs="$(terraform output -json)"
+          get() { echo "$outputs" | jq -r --arg key "$1" '.[$key].value // ""'; }
+          {
+            echo "### Variables for the GitHub environment \`${ENVIRONMENT}\`"
+            echo
+            echo "| Variable | Value | Terraform output |"
+            echo "|---|---|---|"
+            echo "| AKS_RESOURCE_GROUP | $(get resource_group_name) | resource_group_name |"
+            echo "| AKS_CLUSTER_NAME | $(get aks_name) | aks_name |"
+            echo "| KEY_VAULT_NAME | $(get key_vault_name) | key_vault_name |"
+            echo "| WORKLOAD_IDENTITY_CLIENT_ID | $(get workload_identity_client_id) | workload_identity_client_id |"
+            echo "| INGRESS_HOST | $(get ingress_fqdn) | ingress_fqdn |"
+          } >> "$GITHUB_STEP_SUMMARY"

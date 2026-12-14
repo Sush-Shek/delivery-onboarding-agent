@@ -1,0 +1,165 @@
+# Release: pushing a tag v<semver> publishes the version.
+#   1. every CI gate must pass again on the tagged commit (ci.yml is reused);
+#   2. the image is built and pushed to ACR as :<semver>, then signed with cosign (keyless);
+#   3. a CycloneDX SBOM of the pushed image is generated;
+#   4. a GitHub release with generated notes and the SBOM attached is created.
+# Cut tags only from commits on main: the workflow refuses anything else.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+# One release run per tag; a release is never cancelled half way.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: delivery-onboarding-agent
+
+jobs:
+  ci:
+    name: CI gates
+    # Reusable workflow: needs at least the permissions that its jobs request.
+    permissions:
+      contents: read
+      security-events: write
+      pull-requests: read
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Build, sign, SBOM, publish
+    needs: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Federated credentials cannot match a tag pattern, so this job authenticates through a GitHub
+    # environment (subject repo:<owner>/<repo>:environment:release). Create the environment and
+    # restrict its deployment tags to v*; bootstrap_azure_oidc.sh creates the Azure side.
+    environment:
+      name: release
+    permissions:
+      # contents: write creates the GitHub release; id-token: write is used by Azure login and cosign.
+      contents: write
+      id-token: write
+    env:
+      ACR_NAME: ${{ vars.ACR_NAME }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # Full history so that the ancestry check and the release notes can see main.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate tag and derive version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if ! [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::tag '${tag}' is not a semantic version (expected vMAJOR.MINOR.PATCH[-prerelease])"
+            exit 1
+          fi
+          # Releases are signed tags (docs/PYTHON_STANDARDS.md): the tag must be annotated and
+          # GitHub must have verified its signature. Create it with: git tag -s vX.Y.Z -m "vX.Y.Z"
+          object_type="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq '.object.type')"
+          if [ "$object_type" != "tag" ]; then
+            echo "::error::${tag} is a lightweight tag; create a signed, annotated tag (git tag -s)"
+            exit 1
+          fi
+          tag_object="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq '.object.sha')"
+          verified="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_object}" --jq '.verification.verified')"
+          if [ "$verified" != "true" ]; then
+            echo "::error::the signature of ${tag} is not verified by GitHub; add your signing key to GitHub and re-tag"
+            exit 1
+          fi
+          # Release only what has been reviewed and merged.
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::${GITHUB_SHA} is not reachable from main; tag a commit on main"
+            exit 1
+          fi
+          # Image tags may not contain "+", so build metadata is replaced by "_".
+          version="${tag#v}"
+          echo "version=${version//+/_}" >> "$GITHUB_OUTPUT"
+          if [[ "$tag" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+      # Subject repo:<owner>/<repo>:environment:release (see the job comment above).
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Resolve image repository and log in to ACR
+        id: ref
+        run: |
+          set -euo pipefail
+          if [ -z "$ACR_NAME" ]; then
+            echo "::error::repository variable ACR_NAME is not set"
+            exit 1
+          fi
+          az acr login --name "$ACR_NAME"
+          echo "repository=${ACR_NAME}.azurecr.io/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      # Only the semver tag is pushed here. The :<git-sha> tag belongs to cd.yml and must keep
+      # pointing at the image that was tested in dev and test.
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          tags: ${{ steps.ref.outputs.repository }}:${{ steps.version.outputs.version }}
+          build-args: |
+            REVISION=${{ github.sha }}
+            SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
+            VERSION=${{ steps.version.outputs.version }}
+          provenance: mode=max
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign image (cosign keyless)
+        env:
+          REPOSITORY: ${{ steps.ref.outputs.repository }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${REPOSITORY}@${DIGEST}"
+      # The SBOM describes the pushed digest, so it can be matched to the signed artifact later.
+      - name: SBOM of the release image (CycloneDX)
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ steps.ref.outputs.repository }}@${{ steps.build.outputs.digest }}
+          format: cyclonedx-json
+          output-file: sbom-${{ steps.version.outputs.version }}.cdx.json
+          artifact-name: sbom-release-cyclonedx
+          upload-artifact-retention: 90
+      - name: Write release summary
+        env:
+          REPOSITORY: ${{ steps.ref.outputs.repository }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Release ${GITHUB_REF_NAME}"
+            echo
+            echo "- Image: \`${REPOSITORY}:${VERSION}\`"
+            echo "- Digest: \`${DIGEST}\`"
+            echo "- Verify: \`cosign verify ${REPOSITORY}@${DIGEST} --certificate-identity-regexp '^https://github\.com/${GITHUB_REPOSITORY}/\.github/workflows/release\.yml@refs/tags/v' --certificate-oidc-issuer https://token.actions.githubusercontent.com\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
+          prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
+          files: sbom-${{ steps.version.outputs.version }}.cdx.json
+          fail_on_unmatched_files: true

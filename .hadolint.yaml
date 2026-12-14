@@ -1,0 +1,16 @@
+# Hadolint configuration, used by CI (hadolint-action), pre-commit and `hadolint Dockerfile`.
+# Rules are not silenced here. If a rule must be suppressed, do it inline next to the instruction
+# (`# hadolint ignore=DL3008`) with a reason and a ticket id, so that the exception is reviewed
+# together with the Dockerfile line it affects.
+
+# Fail the build on warnings and errors; informational and style findings are still printed.
+failure-threshold: warning
+
+# DL3026: base images may only come from these registries. Add the ACR login server of the
+# environment (for example myregistry.azurecr.io) if images are mirrored there.
+trustedRegistries:
+  - docker.io
+  - ghcr.io
+  - mcr.microsoft.com
+  - public.ecr.aws
+  - quay.io

@@ -1,0 +1,56 @@
+"""FastAPI application factory."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+
+from << pkg >> import __version__
+from << pkg >>.api.routes import router
+from << pkg >>.config import get_settings
+from << pkg >>.logging_config import configure_logging, get_logger
+from << pkg >>.telemetry import configure_telemetry
+
+_log = get_logger(__name__)
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    _log.info("startup", env=settings.app_env, version=__version__)
+    yield
+    _log.info("shutdown")
+
+
+def create_app() -> FastAPI:
+    """Build the application with health endpoints, routes and telemetry."""
+    settings = get_settings()
+    app = FastAPI(
+        title="<< name >>",
+        version=__version__,
+        lifespan=_lifespan,
+        docs_url="/docs" if settings.app_env != "prod" else None,
+    )
+    app.include_router(router, prefix="/api/v1")
+
+    @app.get("/healthz", include_in_schema=False)
+    async def healthz() -> dict[str, str]:
+        """Liveness probe."""
+        return {"status": "ok"}
+
+    @app.get("/readyz", include_in_schema=False)
+    async def readyz() -> dict[str, str]:
+        """Readiness probe."""
+        return {"status": "ready"}
+
+    FastAPIInstrumentor.instrument_app(
+        app, tracer_provider=configure_telemetry(settings), excluded_urls="healthz,readyz"
+    )
+    return app
+
+
+app = create_app()

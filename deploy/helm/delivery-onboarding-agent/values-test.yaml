@@ -1,0 +1,29 @@
+# Test / staging: production-shaped (2+ replicas, spread, PDB) at a reduced size.
+config:
+  appEnv: test
+  logLevel: INFO
+
+replicaCount: 2
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 3
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+resources:
+  requests:
+    cpu: 150m
+    memory: 256Mi
+  limits:
+    cpu: 750m
+    memory: 512Mi
+
+ingress:
+  host: onboarding-test.example.com
+  tls:
+    clusterIssuer: letsencrypt-prod

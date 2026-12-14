@@ -1,0 +1,19 @@
+apiVersion: v2
+name: delivery-onboarding-agent
+description: >-
+  Helm chart for the delivery onboarding agent (FastAPI service). Deploys the workload with
+  Azure Workload Identity, Key Vault secrets via the Secrets Store CSI driver, ingress-nginx
+  ingress with cert-manager TLS, and an optional OpenTelemetry Collector sidecar that exports to
+  Azure Monitor (Application Insights).
+type: application
+# Chart version: bump on every chart change (SemVer). Independent of the application version.
+version: 0.1.0
+# appVersion is the default image tag when values.image.tag is empty. CD overrides image.tag with
+# the immutable git SHA; prod values pin a release tag explicitly.
+appVersion: "0.1.0"
+kubeVersion: ">=1.29.0-0"
+keywords:
+  - fastapi
+  - onboarding
+  - azure
+  - workload-identity

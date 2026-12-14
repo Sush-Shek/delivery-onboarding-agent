@@ -1,0 +1,252 @@
+# GitLab CI mirror of .github/workflows/ci.yml, for the day the repository moves to GitLab.
+# It is NOT run today: GitHub Actions is the active pipeline. Keep both in step; the mapping from
+# GitHub job to GitLab job is in docs/PIPELINE.md ("GitLab mirror").
+#
+# Scope: the CI gates only. Delivery (cd.yml, infra.yml, release.yml) is not mirrored; the notes in
+# docs/PIPELINE.md describe how it maps onto GitLab environments and ID tokens (OIDC).
+#
+# Runner requirements: Docker executor; the container jobs use Docker-in-Docker and therefore need
+# a runner with privileged mode (or replace them with a rootless builder such as BuildKit).
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages:
+  - lint
+  - test
+  - security
+  - build
+  - iac
+
+variables:
+  # Same tool versions as the GitHub workflows.
+  UV_IMAGE: ghcr.io/astral-sh/uv:0.13.6-python3.12-bookworm
+  GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1
+  HADOLINT_IMAGE: hadolint/hadolint:v2.14.0-debian
+  TRIVY_IMAGE: aquasec/trivy:latest
+  SYFT_IMAGE: anchore/syft:latest
+  CHECKOV_IMAGE: bridgecrew/checkov:latest
+  TERRAFORM_IMAGE: hashicorp/terraform:1.13.5
+  DOCKER_IMAGE: docker:27
+  CI_IMAGE_NAME: delivery-onboarding-agent:ci
+  UV_LOCKED: "1"
+  UV_LINK_MODE: copy
+  UV_CACHE_DIR: $CI_PROJECT_DIR/.uv-cache
+
+default:
+  interruptible: true
+
+# Shared setup for every job that needs the locked Python environment.
+.python:
+  image: $UV_IMAGE
+  cache:
+    key:
+      files: [uv.lock]
+    paths: [.uv-cache]
+  before_script:
+    # --locked fails the job when uv.lock is missing or stale.
+    - uv sync --locked --all-extras --dev
+
+# ---- lint -----------------------------------------------------------------------------------
+lint:
+  extends: .python
+  stage: lint
+  script:
+    - uv run ruff check .
+    - uv run ruff format --check .
+
+typecheck:
+  extends: .python
+  stage: lint
+  script:
+    - uv run mypy
+
+clean-code:
+  extends: .python
+  stage: lint
+  script:
+    - uv run python scripts/clean_code_check.py --output clean-code-report.json
+  artifacts:
+    when: always
+    paths: [clean-code-report.json]
+    expire_in: 2 weeks
+
+# ---- test -----------------------------------------------------------------------------------
+test:
+  extends: .python
+  stage: test
+  script:
+    # Coverage options and the 85 percent floor come from [tool.pytest.ini_options] addopts.
+    - uv run pytest --junitxml=junit.xml
+  coverage: '/TOTAL.*\s+(\d+(?:\.\d+)?)%/'
+  artifacts:
+    when: always
+    paths: [coverage.xml, junit.xml]
+    reports:
+      junit: junit.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+    expire_in: 2 weeks
+
+# ---- security -------------------------------------------------------------------------------
+security-sast:
+  extends: .python
+  stage: security
+  script:
+    - uv run bandit -c pyproject.toml -r src -f json -o bandit.json
+  after_script:
+    # The SARIF copy is kept as an artifact; GitLab's own SAST report format is different.
+    - uv run --with "bandit[sarif]" bandit -c pyproject.toml -r src -f sarif -o bandit.sarif --exit-zero
+  artifacts:
+    when: always
+    paths: [bandit.json, bandit.sarif]
+    expire_in: 2 weeks
+
+dependency-audit:
+  extends: .python
+  stage: security
+  script:
+    # A uv virtualenv has no pip; audit the exact pinned set exported from uv.lock.
+    - uv export --locked --all-extras --no-emit-project --format requirements-txt --output-file requirements-audit.txt
+    - uv run pip-audit --requirement requirements-audit.txt --disable-pip --no-deps --strict --progress-spinner off
+
+trivy-fs:
+  stage: security
+  image:
+    name: $TRIVY_IMAGE
+    entrypoint: [""]
+  script:
+    - trivy fs --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 .
+
+secret-scan:
+  stage: security
+  image:
+    name: $GITLEAKS_IMAGE
+    entrypoint: [""]
+  variables:
+    # Full history: a secret removed in a later commit is still a leaked secret.
+    GIT_DEPTH: "0"
+  script:
+    - gitleaks git --config .gitleaks.toml --redact --verbose .
+
+# ---- build (container) ----------------------------------------------------------------------
+hadolint:
+  stage: build
+  image:
+    name: $HADOLINT_IMAGE
+    entrypoint: [""]
+  script:
+    - hadolint --config .hadolint.yaml Dockerfile
+
+container-build:
+  stage: build
+  image: $DOCKER_IMAGE
+  services:
+    - name: docker:27-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: /certs
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: /certs/client
+  script:
+    # Never pushed: CI only proves that the image builds. Publishing belongs to the delivery pipeline.
+    - >-
+      docker build
+      --build-arg REVISION="$CI_COMMIT_SHA"
+      --build-arg SOURCE_URL="$CI_PROJECT_URL"
+      --tag "$CI_IMAGE_NAME" .
+    - docker save --output image.tar "$CI_IMAGE_NAME"
+    # Same smoke test as the GitHub job: read-only root, writable /tmp, no capabilities, uid 10001.
+    - >-
+      cid="$(docker run --detach --read-only --tmpfs /tmp --cap-drop ALL
+      --security-opt no-new-privileges
+      --env AGENT_OFFLINE=true --env APP_ENV=test --env AUDIT_LOG_PATH=/tmp/audit.jsonl
+      "$CI_IMAGE_NAME")"
+    - test "$(docker inspect --format '{{.Config.User}}' "$cid")" = "10001:10001"
+    - |
+      for path in /healthz /readyz; do
+        ok=0
+        for _ in $(seq 1 20); do
+          if docker exec "$cid" python -c "import sys, urllib.request; urllib.request.urlopen('http://127.0.0.1:8080${path}', timeout=2); sys.exit(0)"; then ok=1; break; fi
+          sleep 2
+        done
+        [ "$ok" = "1" ] || { docker logs "$cid"; exit 1; }
+      done
+  artifacts:
+    paths: [image.tar]
+    expire_in: 1 day
+
+container-scan:
+  stage: build
+  needs: [container-build]
+  image:
+    name: $TRIVY_IMAGE
+    entrypoint: [""]
+  script:
+    - trivy image --input image.tar --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1
+
+sbom-image:
+  stage: build
+  needs: [container-build]
+  image:
+    name: $SYFT_IMAGE
+    entrypoint: [""]
+  script:
+    - syft docker-archive:image.tar --output cyclonedx-json=sbom-image.cdx.json
+  artifacts:
+    paths: [sbom-image.cdx.json]
+    expire_in: 4 weeks
+
+sbom:
+  stage: build
+  image:
+    name: $SYFT_IMAGE
+    entrypoint: [""]
+  script:
+    - syft dir:. --output cyclonedx-json=sbom-source.cdx.json
+  artifacts:
+    paths: [sbom-source.cdx.json]
+    expire_in: 4 weeks
+
+# ---- iac ------------------------------------------------------------------------------------
+terraform-validate:
+  stage: iac
+  image:
+    name: $TERRAFORM_IMAGE
+    entrypoint: [""]
+  script:
+    - cd infra/terraform
+    - terraform fmt -check -recursive -diff
+    # -backend=false: validation needs neither state nor Azure credentials.
+    - terraform init -backend=false -input=false
+    - terraform validate
+
+helm-lint:
+  stage: iac
+  image: alpine:3.22
+  before_script:
+    - apk add --no-cache helm bash
+  script:
+    - |
+      set -eu
+      chart=deploy/helm/delivery-onboarding-agent
+      found=0
+      for values in "$chart"/values-*.yaml; do
+        [ -e "$values" ] || continue
+        found=1
+        helm lint "$chart" --strict --values "$values"
+      done
+      [ "$found" = "1" ] || { echo "no values-<env>.yaml files found under $chart"; exit 1; }
+
+checkov:
+  stage: iac
+  image:
+    name: $CHECKOV_IMAGE
+    entrypoint: [""]
+  script:
+    - checkov --directory . --framework terraform helm --config-file .checkov.yaml

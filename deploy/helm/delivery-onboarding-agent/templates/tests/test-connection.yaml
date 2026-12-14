@@ -1,0 +1,50 @@
+{{- if .Values.test.enabled }}
+# helm test: calls the liveness and readiness endpoints through the Service.
+#   helm test delivery-onboarding-agent -n onboarding
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "doa.fullname" . }}-test
+  namespace: {{ include "doa.namespace" . }}
+  labels:
+    # Deliberately NOT the app selector labels, so the Service never routes to this pod.
+    helm.sh/chart: {{ include "doa.chart" . }}
+    app.kubernetes.io/name: {{ include "doa.name" . }}-test
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: helm-test
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/part-of: delivery-onboarding-agent
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    checkov.io/skip1: "CKV_K8S_8=Short-lived test pod, a liveness probe adds nothing"
+    checkov.io/skip2: "CKV_K8S_9=Short-lived test pod, a readiness probe adds nothing"
+    checkov.io/skip3: "CKV_K8S_43=Test image is pinned by tag; mirror and pin by digest in locked-down clusters"
+spec:
+  serviceAccountName: {{ include "doa.serviceAccountName" . }}
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
+  containers:
+    - name: curl
+      image: {{ printf "%s:%s" .Values.test.image.repository .Values.test.image.tag | quote }}
+      imagePullPolicy: {{ .Values.test.image.pullPolicy }}
+      args:
+        - --fail
+        - --silent
+        - --show-error
+        - --max-time
+        - "10"
+        - --retry
+        - "5"
+        - --retry-delay
+        - "3"
+        - --retry-connrefused
+        - {{ printf "http://%s.%s.svc.cluster.local:%d/healthz" (include "doa.fullname" .) (include "doa.namespace" .) (int .Values.service.port) | quote }}
+        - {{ printf "http://%s.%s.svc.cluster.local:%d/readyz" (include "doa.fullname" .) (include "doa.namespace" .) (int .Values.service.port) | quote }}
+      resources:
+        {{- toYaml .Values.test.resources | nindent 8 }}
+      securityContext:
+        {{- toYaml .Values.containerSecurityContext | nindent 8 }}
+{{- end }}

@@ -1,0 +1,10 @@
+# Local runs only (CI passes the same values with -backend-config). Copy to env/backend.hcl
+# (git-ignored) and use the values printed by scripts/bootstrap_azure_oidc.sh:
+#   terraform init -backend-config=env/backend.hcl
+#   terraform workspace select -or-create <dev|test|prod>
+# Authentication uses Microsoft Entra ID (az login locally, OIDC in CI): no storage account keys.
+resource_group_name  = "rg-doa-tfstate"
+storage_account_name = "stdoatfstate000000" # printed by the bootstrap script
+container_name       = "tfstate"
+key                  = "delivery-onboarding-agent.tfstate"
+use_azuread_auth     = true

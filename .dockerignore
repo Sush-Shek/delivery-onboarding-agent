@@ -1,0 +1,19 @@
+# Allow-list build context: everything is excluded except what the Dockerfile copies.
+# This keeps secrets (.env, *.tfstate, kubeconfigs) and large folders out of the build context
+# and makes the layer cache independent of docs, infra, CI and tests.
+*
+
+# Needed by the Dockerfile (pyproject.toml declares README.md as the package readme).
+!pyproject.toml
+!uv.lock
+!README.md
+!src
+
+# Never ship caches or compiled files even from inside src/.
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.env
+**/.env.*

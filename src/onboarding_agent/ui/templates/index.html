@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Delivery onboarding agent</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header>
+    <h1>Delivery onboarding agent</h1>
+    <p class="muted">Say what you want to build. The agent proposes a plan; nothing is created until you accept it. Planner: <strong>{{ planner }}</strong> · v{{ version }}</p>
+  </header>
+
+  <main>
+    <section id="intent" class="card">
+      <h2>1. Your intent</h2>
+      <label for="prompt">What do you want to do?</label>
+      <textarea id="prompt" rows="4" maxlength="4000" placeholder="Onboard a Python service called payments-ledger for confidential data on Azure"></textarea>
+      <div class="row">
+        <button id="start" type="button">Propose a plan</button>
+        <span id="intent-status" class="muted"></span>
+      </div>
+    </section>
+
+    <section id="questions" class="card hidden">
+      <h2>2. A few details</h2>
+      <form id="questions-form"></form>
+      <div class="row">
+        <button id="answer" type="button">Continue</button>
+      </div>
+    </section>
+
+    <section id="plan" class="card hidden">
+      <h2>3. Proposed plan <span id="plan-source" class="pill"></span></h2>
+      <p id="plan-summary"></p>
+      <details open>
+        <summary>Files the agent will create (<span id="plan-count"></span>)</summary>
+        <table id="plan-items"><thead><tr><th>Path</th><th>Category</th><th>Purpose</th></tr></thead><tbody></tbody></table>
+      </details>
+      <details>
+        <summary>Tools and standards</summary>
+        <ul id="plan-tools"></ul>
+        <ul id="plan-standards"></ul>
+      </details>
+      <details>
+        <summary>Pipeline stages and risks</summary>
+        <ol id="plan-stages"></ol>
+        <ul id="plan-risks"></ul>
+      </details>
+      <label for="comment">Comments or changes (optional)</label>
+      <textarea id="comment" rows="2" maxlength="2000" placeholder="Rename it to ledger-api and set the owner to team-finance"></textarea>
+      <div class="row">
+        <button id="accept" type="button" class="primary">Accept and generate</button>
+        <button id="revise" type="button">Request changes</button>
+        <button id="reject" type="button" class="danger">Reject</button>
+      </div>
+    </section>
+
+    <section id="result" class="card hidden">
+      <h2>4. Result</h2>
+      <p id="result-text"></p>
+      <div class="row">
+        <a id="download" class="button" href="#" download>Download zip</a>
+        <button id="publish" type="button" class="hidden">Publish to GitHub</button>
+        <a id="repo-link" class="button hidden" href="#" target="_blank" rel="noopener">Open repository</a>
+      </div>
+    </section>
+
+    <section id="error" class="card error hidden"><p id="error-text"></p></section>
+  </main>
+
+  <footer class="muted">Every step is recorded in the audit ledger. Session: <code id="session-id">none</code></footer>
+  <script src="/static/app.js"></script>
+</body>
+</html>
