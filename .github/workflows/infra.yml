@@ -167,7 +167,7 @@ jobs:
       # One sticky comment per environment, updated on every push to the PR.
       - name: Plan to pull request comment
         if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.plan.outcome == 'success' }}
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9
         with:
           script: |
             const fs = require('fs');
