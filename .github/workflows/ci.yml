@@ -412,7 +412,7 @@ jobs:
           set -euo pipefail
           terraform init -backend=false -input=false
           terraform validate
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
         with:
           version: ${{ env.HELM_VERSION }}
       # Lint the chart once per environment values file. --strict turns warnings into failures.
