@@ -93,7 +93,7 @@ jobs:
     env:
       ACR_NAME: ${{ vars.ACR_NAME }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # Runs on main without a GitHub environment, so it matches the federated credential for
@@ -187,7 +187,7 @@ jobs:
       IMAGE_DIGEST: ${{ needs.build-and-push.outputs.digest }}
       IMAGE_TAG: ${{ github.sha }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Check required configuration
@@ -371,7 +371,7 @@ jobs:
       IMAGE_DIGEST: ${{ needs.build-and-push.outputs.digest }}
       IMAGE_TAG: ${{ github.sha }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Check required configuration
@@ -572,7 +572,7 @@ jobs:
     steps:
       # The GitHub environment `prod` must have required reviewers: the job pauses here until
       # they approve, and nothing below runs (not even the Azure login) before that.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Check required configuration
